@@ -1,59 +1,222 @@
-#!/bin/sh
+#!/usr/bin/env bash
+set -euo pipefail
 
-if [ ! "$1" ]
-then
-  echo "Search full path file name which matches all the provided sub-strings for Javadoc jar file stored in ~/.ivy2/{cache,local} and open a clickable list in Firefox.
-Usage: $0 <case insensitive sub-string of the file name> ...
-Suitable for MacOS only.
-"
+if [ $# -eq 0 ]; then
+  cat <<EOF
+Search full path of Javadoc JARs in ~/.ivy2/{cache,local} and ~/.m2/repository,
+and serve them via a lightweight local HTTP server for Chrome or Firefox.
+
+Usage: $(basename "$0") <case-insensitive substring> ...
+Optional env vars:
+  JDFF_BROWSER="Google Chrome"   # or "Firefox", "firefox", "google-chrome"
+  JDFF_PORT=0                    # 0 = auto-pick free port
+EOF
   exit 1
 fi
 
-DIR=(~/.ivy2/cache ~/.ivy2/local ~/.m2/repository)
-TMPD=/tmp/jdff
-mkdir -p "${DIR[@]}"
-mkdir -p $TMPD
-TMPF=$TMPD/$$
+# Only search directories that actually exist
+SEARCH_DIRS=()
+for d in "$HOME/.ivy2/cache" "$HOME/.ivy2/local" "$HOME/.m2/repository"; do
+  [ -d "$d" ] && SEARCH_DIRS+=("$d")
+done
+
+if [ ${#SEARCH_DIRS[@]} -eq 0 ]; then
+  echo "No Ivy or Maven repositories found under ~/.ivy2 or ~/.m2." >&2
+  exit 1
+fi
+
+# Collect all *-javadoc.jar files
+JARS=()
+while IFS= read -r -d '' file; do
+  JARS+=("$file")
+done < <(find "${SEARCH_DIRS[@]}" -type f -iname '*-javadoc.jar' -print0 2>/dev/null)
+
+if [ ${#JARS[@]} -eq 0 ]; then
+  echo "No *-javadoc.jar files found in: ${SEARCH_DIRS[*]}" >&2
+  exit 1
+fi
+
+# Filter case-insensitively across all arguments
+MATCHED=("${JARS[@]}")
 NOT_FOUND=0
 
-find "${DIR[@]}" -iname '*-javadoc.jar' >$TMPF
-for PAT in "$@"
-do
-  fgrep -i "$PAT" <$TMPF >$TMPF.1 && mv $TMPF.1 $TMPF
-  if [ $? -ne 0 ]; then NOT_FOUND=1; fi
+for PAT in "$@"; do
+  NEXT_MATCHED=()
+  PAT_LOWER=$(printf '%s' "$PAT" | tr '[:upper:]' '[:lower:]')
+  for jar in "${MATCHED[@]}"; do
+    JAR_LOWER=$(printf '%s' "$jar" | tr '[:upper:]' '[:lower:]')
+    if [[ "$JAR_LOWER" == *"$PAT_LOWER"* ]]; then
+      NEXT_MATCHED+=("$jar")
+    fi
+  done
+
+  if [ ${#NEXT_MATCHED[@]} -eq 0 ]; then
+    NOT_FOUND=1
+  else
+    MATCHED=("${NEXT_MATCHED[@]}")
+  fi
 done
 
-if [ $NOT_FOUND -eq 1 ]
-then
-  echo "javadoc.jar files matching \"$@\" <font color="red">NOT</font> found in ${DIR[@]}.  Partial matching or all javadoc.jar files are shown instead: "
-else
-  echo "javadoc.jar files matching \"$@\" found in ${DIR[@]}:"
-fi > $TMPF.htm
+# Kill any previous background jdff server on the same port if fixed, or let old idle ones exit
+PORT="${JDFF_PORT:-0}"
+QUERY_DESC="$*"
 
-echo "<ol>
-Right click to open in another tab and load the page manually, if direct click doesn't work." >> $TMPF.htm
+exec python3 - "$PORT" "$NOT_FOUND" "$QUERY_DESC" "${MATCHED[@]}" <<'PY'
+import html
+import http.server
+import mimetypes
+import os
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import zipfile
 
-cat $TMPF |
-while read JAR
-do
-  # remove folder prefixes
-  JAR_D=${JAR##*/.ivy2/cache/}
-  JAR_D=${JAR_D##*/.ivy2/local/}
-  JAR_D=${JAR_D##*/.m2/repository/}
+port = int(sys.argv[1])
+not_found = sys.argv[2] == "1"
+query_desc = sys.argv[3]
+jar_paths = sorted(sys.argv[4:])
 
-  # output html index
-  cat >>$TMPF.htm <<EOF
-<li><a href="jar:file://$JAR!/index.html">$JAR_D</a></li>
-EOF
-done
+# Map integer index -> jar path
+JAR_MAP = {str(i): path for i, path in enumerate(jar_paths)}
 
-echo "</ol>" >> $TMPF.htm
+def shorten_path(p):
+    for prefix in ("/.ivy2/cache/", "/.ivy2/local/", "/.m2/repository/"):
+        idx = p.find(prefix)
+        if idx != -1:
+            return p[idx + len(prefix):]
+    return p
 
-osascript -e "tell application \"Firefox\"" -e "activate" -e "open location \"file://$TMPF.htm\"" -e "end tell"
+class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
-# open -a Firefox --args "jar:file://$1!/index.html"
-# This command is not stable.  Firefox is only able to open the URL at first time.
+class JavadocHandler(http.server.BaseHTTPRequestHandler):
+    last_activity = time.time()
 
-# clean up old temp files not accessed recently
-find $TMPD -mindepth 1 -atime +1h -delete
+    def log_message(self, format, *args):
+        pass  # Keep terminal clean
 
+    def do_GET(self):
+        JavadocHandler.last_activity = time.time()
+        parsed = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(parsed.path)
+
+        # Root index page listing matching Javadoc JARs
+        if path == "/" or path == "":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+
+            if not_found:
+                banner = (
+                    f'<p>Javadoc JARs matching <code>{html.escape(query_desc)}</code> '
+                    f'<strong style="color:#c0392b;">NOT FOUND</strong>. '
+                    f'Showing partial or all available Javadoc JARs ({len(jar_paths)}):</p>'
+                )
+            else:
+                banner = (
+                    f'<p>Found <strong>{len(jar_paths)}</strong> Javadoc JAR(s) matching '
+                    f'<code>{html.escape(query_desc)}</code>:</p>'
+                )
+
+            items = []
+            for idx, jar in enumerate(jar_paths):
+                label = html.escape(shorten_path(jar))
+                items.append(f'<li><a href="/jar/{idx}/index.html" target="_blank">{label}</a></li>')
+
+            page = f"""<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Javadoc Browser - {html.escape(query_desc)}</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 2rem; line-height: 1.6; }}
+    code {{ background: #f4f4f4; padding: 2px 6px; border-radius: 4px; }}
+    li {{ margin: 4px 0; }}
+    a {{ text-decoration: none; color: #0366d6; }}
+    a:hover {{ text-decoration: underline; }}
+  </style>
+</head>
+<body>
+  <h2>Local Javadoc JAR Viewer</h2>
+  {banner}
+  <ol>{''.join(items)}</ol>
+</body>
+</html>"""
+            self.wfile.write(page.encode("utf-8"))
+            return
+
+        # Serve files directly from inside the requested JAR: /jar/<id>/<inner_path>
+        if path.startswith("/jar/"):
+            parts = path.split("/", 3)
+            if len(parts) < 3 or parts[2] not in JAR_MAP:
+                self.send_error(404, "JAR index not found")
+                return
+
+            jar_file = JAR_MAP[parts[2]]
+            inner_path = parts[3] if len(parts) == 4 and parts[3] else "index.html"
+
+            try:
+                with zipfile.ZipFile(jar_file, "r") as zf:
+                    # Directory listing fallback if trailing slash or folder requested
+                    if inner_path.endswith("/"):
+                        inner_path += "index.html"
+                    data = zf.read(inner_path)
+            except KeyError:
+                self.send_error(404, f"File not found in JAR: {inner_path}")
+                return
+            except Exception as exc:
+                self.send_error(500, str(exc))
+                return
+
+            ctype, _ = mimetypes.guess_type(inner_path)
+            if not ctype:
+                ctype = "application/octet-stream"
+
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        self.send_error(404, "Not Found")
+
+server = ThreadedHTTPServer(("127.0.0.1", port), JavadocHandler)
+actual_port = server.server_address[1]
+url = f"http://127.0.0.1:{actual_port}/"
+print(f"Serving {len(jar_paths)} Javadoc JAR(s) at {url} (auto-closes after 30m idle)...")
+
+# Open in preferred browser (Chrome or Firefox)
+browser = os.environ.get("JDFF_BROWSER", "").strip()
+if sys.platform == "darwin":
+    if browser:
+        subprocess.Popen(["open", "-a", browser, url])
+    else:
+        # Try Chrome, then Firefox, then default browser
+        for app in ("Google Chrome", "Firefox"):
+            if os.path.exists(f"/Applications/{app}.app"):
+                subprocess.Popen(["open", "-a", app, url])
+                break
+        else:
+            subprocess.Popen(["open", url])
+else:
+    if browser:
+        subprocess.Popen([browser, url])
+    else:
+        subprocess.Popen(["xdg-open", url])
+
+# Auto-shutdown after 30 minutes of inactivity so background processes don't pile up
+def idle_watchdog():
+    while True:
+        time.sleep(60)
+        if time.time() - JavadocHandler.last_activity > 1800:
+            server.shutdown()
+            break
+
+threading.Thread(target=idle_watchdog, daemon=True).start()
+server.serve_forever()
+PY

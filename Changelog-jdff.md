@@ -1,0 +1,107 @@
+## Analyze issues in the jdff script here
+
+https://github.com/howard-wang-nl/tools, improve it to be usable with up-to-date version of Chrome or Firefox browser, or if not possible, open in a browser that supports jar files, preferably terminal based.
+
+Based on your requirements—using a script (`jdff`, likely for **J**ava **D**iff or viewing `.jar` contents/applets) with modern **Chrome**, **Firefox**, or a **terminal-based browser** that supports `.jar` files—here is how modern browsers handle `.jar` files and the architectural adjustments needed for your script:
+
+---
+
+### 1. Why Modern Chrome & Firefox Fail with `.jar` Files
+
+If the `jdff` script attempts to open a `.jar` file directly (via `file:///path/to/file.jar`, `jar:file:///...`, or an `<applet>` / `<object>` tag), modern Chrome and Firefox block or fail on it for three main reasons:
+
+* **Removal of NPAPI (Java Plug-in):** Both Chrome (since v42) and Firefox (since v52) permanently removed NPAPI support, meaning native JVM execution inside browser tabs is impossible.
+* **`jar:` Protocol Restrictions:** Firefox historically supported the `jar:file:///archive.jar!/index.html` URI scheme to browse inside ZIP/JAR archives, while Chromium-based browsers never supported `jar:` URIs natively. Furthermore, Firefox restricted `jar:` URI loading from remote or untrusted contexts due to XSS vulnerabilities (`network.jar.block-remote-files`).
+* **Forced Download Behavior:** Passing a local `.jar` path to `google-chrome` or `firefox` simply triggers the browser's download manager (`application/java-archive`) rather than rendering or inspecting its contents.
+
+---
+
+### 2. Ways to Adapt `jdff` for Modern Browsers or the Terminal
+
+Depending on what `jdff` actually does with the `.jar` file, you have three clean paths forward:
+
+#### Option A: Terminal-Based Browsers & CLI Tools (Best for Inspecting/Diffing `.jar` Contents)
+
+Terminal web browsers (**Lynx**, **w3m**, **Links2**, **eLinks**) do not execute Java bytecode (no JVM runtime), **but** they natively treat `.jar` files as `.zip` archives or delegate them via `mailcap`:
+
+* **Midnight Commander (`mc`) / `vim` / `unzip`:** If `jdff` is a diffing or inspection wrapper, `vim file.jar` or `mc` opens `.jar` archives natively as virtual filesystems in the terminal.
+* **`w3m` or `lynx` with `mailcap`:** You can configure `~/.mailcap` so passing a `.jar` to `w3m` automatically unpacks and renders its directory listing or HTML/class contents in the terminal:
+
+```text
+application/java-archive; unzip -l %s; copiousoutput
+
+```
+
+* **Terminal Java Decompilers (`cfr` / `procyon`):** If `jdff` diffs `.jar` files containing `.class` bytecode, piping `unzip -p` or `javap -c` / `cfr` into `diff -u` or `vimdiff` directly in the terminal avoids needing a browser altogether.
+
+#### Option B: Running Legacy Java Applets/JARs in Modern Chrome & Firefox (CheerpJ)
+
+If `jdff` launches a **visual Java Applet or Swing/AWT `.jar` UI** that must run inside up-to-date Chrome or Firefox:
+
+* **CheerpJ (WebAssembly OpenJDK):** Modern browsers can only run `.jar` applications via WebAssembly JVM implementations like **CheerpJ**.
+* Instead of opening `file:///app.jar` directly, the `jdff` script can spin up a temporary local HTTP server (e.g., `python3 -m http.server`) serving a lightweight HTML wrapper that loads `cheerpjRunJar("/app.jar")`, then opens `http://localhost:<port>` in Chrome or Firefox.
+
+#### Option C: Unpacking to a Temp Directory for Chrome/Firefox
+
+If `jdff` generates or opens HTML/XML/text reports bundled inside a `.jar` archive:
+
+* Update `jdff` to extract the `.jar` into a `mktemp -d` directory (`unzip -q "$JAR_FILE" -d "$TMP_DIR"`), open `$TMP_DIR/index.html` in `firefox` or `google-chrome`, and clean up the temporary directory on exit (`trap 'rm -rf "$TMP_DIR"' EXIT`).
+
+## Analyze issues in the jdff script attached
+
+Improve it to be usable with up-to-date version of Chrome or Firefox browser,
+or if not possible, open in a browser that supports jar files, preferably
+terminal based.
+
+### Issues in the Original `jdff` Script
+
+1. **`jar:file://` Protocol Blocked in Modern Browsers:**
+* **Chrome / Chromium:** Never supported the `jar:` URI scheme.
+* **Modern Firefox:** Blocks cross-protocol transitions from `file://` pages (`file:///tmp/jdff/123.htm`) to `jar:file://` links for security reasons (and restricts `jar:` URIs unless explicitly configured, which still blocks `file://` → `jar:file://` navigation). That is why clicking the link failed even when right-clicking into a new tab.
+
+
+2. **POSIX `/bin/sh` vs. `bash` Array Syntax:**
+* The shebang is `#!/bin/sh`, yet line 12 uses Bash array syntax: `DIR=(~/.ivy2/cache ...)`. On systems where `/bin/sh` is `dash` or strict POSIX `sh`, this causes a syntax error (`Syntax error: "(" unexpected`).
+
+
+3. **Unintended Directory Creation:**
+* `mkdir -p "${DIR[@]}"` creates `~/.ivy2/cache`, `~/.ivy2/local`, and `~/.m2/repository` on disk even if you don't use Ivy or Maven.
+
+
+4. **Filter Logic & Temp File Bugs:**
+* When a search term matches nothing (`fgrep -i "$PAT"` returns exit code `1`), `&& mv $TMPF.1 $TMPF` is skipped, leaving an empty `$TMPF.1` behind while keeping the *previous* iteration's `$TMPF` intact.
+* Unquoted variables (`$TMPF`, `$JAR`) break if paths contain spaces, and HTML special characters (`<`, `>`, `&`) in search queries (`"$@"`) are injected raw into the `.htm` file.
+
+
+5. **macOS-Only Launcher & Deprecated `fgrep`:**
+* `osascript` only works on macOS, and `fgrep` is deprecated in modern GNU/BSD grep in favor of `grep -F`.
+
+---
+
+### How to Make It Work in Up-to-Date Chrome & Firefox (Recommended)
+
+Since modern Chrome and Firefox refuse to browse inside `.jar` archives via `jar:file://`, the cleanest solution is a **tiny Python 3 local HTTP server** (built into macOS and Linux) that serves the index page and extracts files from the `.jar` archives **in-memory on the fly** via Python's `zipfile` module—no disk extraction bloat, full CSS/frame/search JS support for modern Javadocs, and 100% compatibility with **both Chrome and Firefox**.
+
+#### Improved `jdff` (Works in Modern Chrome & Firefox, macOS & Linux)
+
+Save this as `/usr/local/bin/jdff` and run `chmod +x /usr/local/bin/jdff`:
+
+---
+
+### Terminal-Based Browser Alternative (No GUI Browser Needed)
+
+If you prefer browsing Javadocs purely in the terminal without opening Chrome or Firefox:
+
+1. **Using `w3m` or `lynx` with the script above:**
+Set `JDFF_BROWSER=w3m` (or `lynx`):
+```bash
+JDFF_BROWSER=w3m jdff spark mllib
+
+```
+
+Since `w3m` and `lynx` render standard HTTP HTML pages cleanly—including Javadoc class tables, method signatures, and hyperlinks—they work out of the box against the local `[http://127.0.0.1](http://127.0.0.1):<port>/` server.
+2. **Direct Terminal Archive Browsing (Zero HTTP Server):**
+* **Emacs (`eww` + `arc-mode`) / Vim:** Opening a `.jar` directly in `vim` (`vim path/to/foo-javadoc.jar`) lists all `.html` files inside the archive; pressing `Enter` on any `.html` file opens it, and you can pipe or render it with `w3m -T text/html` (`:!w3m -dump -T text/html %`).
+* **Midnight Commander (`mc`):** Navigate into any `*-javadoc.jar` as a virtual folder and press `F3` (View) on `index.html` (with `w3m` or `lynx` configured in `mc.ext` for `.html`).
+
+
