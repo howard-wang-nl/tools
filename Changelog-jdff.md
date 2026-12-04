@@ -294,3 +294,19 @@ Run **`jdff --rebuild`** once so the SQLite cache re-indexes existing Java 8 Jav
 
 * `jdff JavaStreamingContext awaitTermination` (if overloaded—`awaitTermination()` and `awaitTermination(long)`—it shows both overloaded anchors cleanly at the top; if unique, it jumps straight to `#awaitTermination`).
 
+
+## Fix error: `jdff --rebuild` line 106: POSITIONAL[@]: unbound variable
+
+### Root Cause
+
+With `set -u` (`nounset`) enabled at the top of `/usr/local/bin/jdff`, expanding an empty Bash array (`"${POSITIONAL[@]}"`) triggers `unbound variable` in older Bash versions (such as macOS's default `/bin/bash` 3.2).
+
+When you run `jdff --rebuild` without positional search terms, `POSITIONAL=()` stays empty, so line 106 (`-- "${POSITIONAL[@]}"`) fails before reaching `jdff-server.py`.
+
+---
+
+### Fixed `/usr/local/bin/jdff`
+
+Use `${POSITIONAL[@]+"${POSITIONAL[@]}"}` (standard Bash 3.2+ safe empty-array expansion) on line 106:
+
+Now both `jdff --rebuild` (standalone index rebuild) and `jdff --rebuild JavaStreamingContext awaitTermination` (rebuild + immediate search) work cleanly on macOS Bash 3.2 and modern Bash 5+.
