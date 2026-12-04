@@ -180,4 +180,23 @@ Save as `/usr/local/bin/jdff-server.py` and run `chmod +x /usr/local/bin/jdff-se
 * `jdff --rebuild` — Forces a clean rebuild of `~/.cache/jdff/index.db` without opening a browser.
 * `JDFF_BROWSER=w3m jdff Dataset` — Opens the resolved class page directly inside `w3m` in your terminal.
 
+## Improvement: Use mvn command to find out exact version of the jar file used in current project.
+
+Using `mvn dependency:list` resolves effective POMs, parent POMs, BOM imports (`<scope>import</scope>`), active profiles, and transitive dependencies—which raw XML parsing of `pom.xml` misses.
+
+To avoid Maven's multi-second startup overhead on repeated queries in the same project, the updated `jdff-server.py` caches the resolved `mvn dependency:list` output in SQLite (`pom_snapshots` table) keyed by `pom.xml` path, `mtime`, and `size` (falling back to lightweight XML parsing if `mvn` is unavailable or fails).
+
+---
+
+### Updated `jdff-server.py` (with Cached `mvn dependency:list` Resolution)
+
+Replace `/usr/local/bin/jdff-server.py` with the following (your `/usr/local/bin/jdff` Bash wrapper remains unchanged):
+
+---
+
+### Key Details of the `mvn` Integration
+
+* **Full Dependency Tree Resolution:** Executes `mvn -B -q -o -f pom.xml org.apache.maven.plugins:maven-dependency-plugin:list` so inherited parent POM properties, BOM-managed versions, and transitive dependencies (e.g., the exact `jackson-databind` or `netty` version pulled in by Spark or Kafka) are matched accurately.
+* **Offline-First with Online Retry:** Runs with `-o` first for maximum speed; if Maven returns non-zero because a plugin or parent POM is missing locally, it retries automatically without `-o`.
+* **Per-POM Snapshot Caching:** Stores the resolved `GAV` list in SQLite (`pom_snapshots`) indexed by `pom.xml`'s path, `mtime`, and `size`—so `mvn` runs **once** per `pom.xml` edit, and every subsequent `jdff` lookup in that repository runs in milliseconds.
 

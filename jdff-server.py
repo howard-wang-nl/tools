@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import socketserver
 import sqlite3
 import subprocess
@@ -42,91 +43,7 @@ def shorten_path(p: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1. Parse ./pom.xml to prioritize matching dependency versions
-# ---------------------------------------------------------------------------
-def parse_pom_dependencies(pom_path: str) -> list[tuple[str, str, str]]:
-    """Return list of (groupId, artifactId, resolved_version) from pom.xml."""
-    if not pom_path or not os.path.isfile(pom_path):
-        return []
-    try:
-        tree = ET.parse(pom_path)
-        root = tree.getroot()
-    except Exception:
-        return []
-
-    # Strip XML namespaces for clean tag lookups
-    for elem in root.iter():
-        if "}" in elem.tag:
-            elem.tag = elem.tag.split("}", 1)[1]
-
-    props: dict[str, str] = {}
-    proj_ver = root.findtext("version") or root.findtext("parent/version") or ""
-    proj_gid = root.findtext("groupId") or root.findtext("parent/groupId") or ""
-    if proj_ver:
-        props["project.version"] = proj_ver.strip()
-        props["version"] = proj_ver.strip()
-    if proj_gid:
-        props["project.groupId"] = proj_gid.strip()
-
-    props_el = root.find("properties")
-    if props_el is not None:
-        for child in props_el:
-            if child.text:
-                props[child.tag] = child.text.strip()
-
-    def resolve_vars(val: str) -> str:
-        if not val:
-            return ""
-        for _ in range(5):
-            new_val = re.sub(
-                r"\$\{([^}]+)\}",
-                lambda m: props.get(m.group(1), m.group(0)),
-                val,
-            )
-            if new_val == val:
-                break
-            val = new_val
-        return val.strip()
-
-    # Resolve nested property references
-    for k in list(props.keys()):
-        props[k] = resolve_vars(props[k])
-
-    deps: list[tuple[str, str, str]] = []
-    seen = set()
-    for dep in root.findall(".//dependency"):
-        gid = resolve_vars(dep.findtext("groupId") or "")
-        aid = resolve_vars(dep.findtext("artifactId") or "")
-        ver = resolve_vars(dep.findtext("version") or "")
-        if aid and (gid, aid, ver) not in seen:
-            seen.add((gid, aid, ver))
-            deps.append((gid, aid, ver))
-    return deps
-
-
-def jar_matches_pom(jar_path: str, pom_deps: list[tuple[str, str, str]]) -> bool:
-    """Check if jar_path matches an artifactId (+ version if resolved) from pom.xml."""
-    if not pom_deps:
-        return False
-    norm = jar_path.replace("\\", "/")
-    fname = os.path.basename(norm)
-    for gid, aid, ver in pom_deps:
-        gid_path = gid.replace(".", "/")
-        if gid_path and f"/{gid_path}/" not in norm:
-            continue
-        if ver and not ver.startswith("${"):
-            # Maven: .../artifactId/version/artifactId-version-javadoc.jar
-            # Ivy:   .../artifactId/docs/artifactId-version-javadoc.jar
-            if fname == f"{aid}-{ver}-javadoc.jar" or f"/{aid}/{ver}/" in norm:
-                return True
-        else:
-            if fname.startswith(f"{aid}-") and fname.endswith("-javadoc.jar"):
-                return True
-    return False
-
-
-# ---------------------------------------------------------------------------
-# 2. Persistent SQLite Cache
+# 1. SQLite Cache Initialization (Includes pom_snapshots for mvn output)
 # ---------------------------------------------------------------------------
 def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
@@ -159,6 +76,13 @@ def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
             href TEXT NOT NULL,
             FOREIGN KEY(jar_id) REFERENCES jars(id) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS pom_snapshots (
+            pom_path TEXT PRIMARY KEY,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            deps_json TEXT NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS idx_classes_simple ON classes(simple_name COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS idx_classes_fqcn ON classes(fqcn COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS idx_classes_jar ON classes(jar_id);
@@ -170,6 +94,180 @@ def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
     return conn
 
 
+# ---------------------------------------------------------------------------
+# 2. Exact Dependency Resolution via `mvn dependency:list` (+ XML Fallback)
+# ---------------------------------------------------------------------------
+def resolve_via_mvn(pom_path: str) -> list[tuple[str, str, str]]:
+    """Run `mvn dependency:list` in offline/batch mode to extract exact GAV coordinates."""
+    mvn_bin = shutil.which("mvn")
+    if not mvn_bin:
+        return []
+
+    pom_dir = os.path.dirname(os.path.abspath(pom_path))
+    cmd = [
+        mvn_bin,
+        "-B",          # Batch mode (non-interactive)
+        "-q",          # Quiet (suppress [INFO] noise except plugin output)
+        "-o",          # Offline mode (fast, uses local ~/.m2 cache)
+        "-f", pom_path,
+        "org.apache.maven.plugins:maven-dependency-plugin:list",
+        "-DoutputAbsoluteArtifactFilename=false",
+        "-DexcludeTransitive=false",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=pom_dir,
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        # If offline mode failed because a plugin/parent wasn't cached offline, retry online once
+        if proc.returncode != 0:
+            cmd_online = [c for c in cmd if c != "-o"]
+            proc = subprocess.run(
+                cmd_online,
+                cwd=pom_dir,
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+        if proc.returncode != 0:
+            return []
+    except Exception:
+        return []
+
+    # Matches lines like:
+    #   org.apache.spark:spark-sql_2.12:jar:3.5.3:compile
+    #   com.fasterxml.jackson.core:jackson-databind:jar:2.17.2:compile -- module ...
+    gav_re = re.compile(
+        r"^\s*(?:\[INFO\]\s*)?([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+):[A-Za-z0-9_.-]+:(?:[A-Za-z0-9_.-]+:)?([0-9A-Za-z_.-]+):[a-z]+\b"
+    )
+    deps: list[tuple[str, str, str]] = []
+    seen = set()
+    for line in proc.stdout.splitlines():
+        m = gav_re.match(line)
+        if m:
+            gid, aid, ver = m.group(1), m.group(2), m.group(3)
+            if (gid, aid, ver) not in seen:
+                seen.add((gid, aid, ver))
+                deps.append((gid, aid, ver))
+    return deps
+
+
+def parse_pom_xml_fallback(pom_path: str) -> list[tuple[str, str, str]]:
+    """Fallback static XML parser if mvn is unavailable or fails."""
+    try:
+        root = ET.parse(pom_path).getroot()
+    except Exception:
+        return []
+
+    for elem in root.iter():
+        if "}" in elem.tag:
+            elem.tag = elem.tag.split("}", 1)[1]
+
+    props: dict[str, str] = {}
+    proj_ver = root.findtext("version") or root.findtext("parent/version") or ""
+    proj_gid = root.findtext("groupId") or root.findtext("parent/groupId") or ""
+    if proj_ver:
+        props["project.version"] = props["version"] = proj_ver.strip()
+    if proj_gid:
+        props["project.groupId"] = proj_gid.strip()
+
+    props_el = root.find("properties")
+    if props_el is not None:
+        for child in props_el:
+            if child.text:
+                props[child.tag] = child.text.strip()
+
+    def resolve_vars(val: str) -> str:
+        for _ in range(5):
+            nv = re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), val)
+            if nv == val:
+                break
+            val = nv
+        return val.strip()
+
+    for k in list(props):
+        props[k] = resolve_vars(props[k])
+
+    deps: list[tuple[str, str, str]] = []
+    seen = set()
+    for dep in root.findall(".//dependency"):
+        gid = resolve_vars(dep.findtext("groupId") or "")
+        aid = resolve_vars(dep.findtext("artifactId") or "")
+        ver = resolve_vars(dep.findtext("version") or "")
+        if aid and (gid, aid, ver) not in seen:
+            seen.add((gid, aid, ver))
+            deps.append((gid, aid, ver))
+    return deps
+
+
+def get_project_dependencies(
+    conn: sqlite3.Connection, pom_path: str
+) -> tuple[list[tuple[str, str, str]], str]:
+    """Return ([(groupId, artifactId, version), ...], resolution_source) with SQLite caching."""
+    if not pom_path or not os.path.isfile(pom_path):
+        return [], ""
+
+    abs_pom = os.path.abspath(pom_path)
+    try:
+        st = os.stat(abs_pom)
+    except OSError:
+        return [], ""
+
+    row = conn.execute(
+        "SELECT mtime, size, source, deps_json FROM pom_snapshots WHERE pom_path = ?",
+        (abs_pom,),
+    ).fetchone()
+
+    if row and row[0] == st.st_mtime and row[1] == st.st_size:
+        return [tuple(x) for x in json.loads(row[3])], f"{row[2]} (cached)"
+
+    print(f"Resolving exact dependency versions via mvn for {abs_pom}...")
+    deps = resolve_via_mvn(abs_pom)
+    source = "mvn dependency:list"
+    if not deps:
+        deps = parse_pom_xml_fallback(abs_pom)
+        source = "pom.xml static fallback"
+
+    conn.execute(
+        """
+        INSERT INTO pom_snapshots (pom_path, mtime, size, source, deps_json)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(pom_path) DO UPDATE SET
+            mtime = excluded.mtime,
+            size = excluded.size,
+            source = excluded.source,
+            deps_json = excluded.deps_json
+        """,
+        (abs_pom, st.st_mtime, st.st_size, source, json.dumps(deps)),
+    )
+    conn.commit()
+    return deps, source
+
+
+def jar_matches_pom(jar_path: str, pom_deps: list[tuple[str, str, str]]) -> bool:
+    if not pom_deps:
+        return False
+    norm = jar_path.replace("\\", "/")
+    fname = os.path.basename(norm)
+    for gid, aid, ver in pom_deps:
+        gid_path = gid.replace(".", "/")
+        if gid_path and f"/{gid_path}/" not in norm:
+            continue
+        if ver and not ver.startswith("${"):
+            if fname == f"{aid}-{ver}-javadoc.jar" or f"/{aid}/{ver}/" in norm:
+                return True
+        else:
+            if fname.startswith(f"{aid}-") and fname.endswith("-javadoc.jar"):
+                return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 3. Javadoc JAR Discovery & SQLite Indexing
+# ---------------------------------------------------------------------------
 def discover_jars() -> dict[str, tuple[float, int]]:
     found: dict[str, tuple[float, int]] = {}
     for base in REPO_DIRS:
@@ -188,7 +286,6 @@ def discover_jars() -> dict[str, tuple[float, int]]:
 
 
 def extract_jar_metadata(jar_path: str):
-    """Extract classes and member anchors from a single Javadoc JAR."""
     classes = []
     members = []
     anchor_re = re.compile(r'(?:id|name)=["\']([A-Za-z0-9_.$()-]+)["\']')
@@ -198,7 +295,6 @@ def extract_jar_metadata(jar_path: str):
             names = zf.namelist()
             name_set = set(names)
 
-            # 1. Classes from ZIP directory
             for name in names:
                 if not name.endswith(".html"):
                     continue
@@ -209,7 +305,6 @@ def extract_jar_metadata(jar_path: str):
                 simple = base[:-5]
                 classes.append((fqcn, simple, name))
 
-            # 2. Members: Fast path via Java 11+ member-search-index.js
             if "member-search-index.js" in name_set:
                 raw = zf.read("member-search-index.js").decode("utf-8", errors="ignore")
                 start, end = raw.find("["), raw.rfind("]")
@@ -226,7 +321,6 @@ def extract_jar_metadata(jar_path: str):
                         if inner in name_set:
                             members.append((fqcn, label, f"{inner}#{urllib.parse.quote(url_anchor)}"))
             else:
-                # Fallback for Java 8 Javadocs: parse HTML anchors
                 for fqcn, _, inner in classes:
                     content = zf.read(inner).decode("utf-8", errors="ignore")
                     seen = set()
@@ -249,12 +343,10 @@ def sync_cache(conn: sqlite3.Connection) -> dict[int, str]:
         for row in conn.execute("SELECT id, path, mtime, size FROM jars")
     }
 
-    # Remove deleted JARs
     removed_ids = [cid for path, (cid, _, _) in cached.items() if path not in disk_jars]
     if removed_ids:
         conn.executemany("DELETE FROM jars WHERE id = ?", [(i,) for i in removed_ids])
 
-    # Identify new or modified JARs
     to_index = [
         path
         for path, (mtime, size) in disk_jars.items()
@@ -297,7 +389,7 @@ def sync_cache(conn: sqlite3.Connection) -> dict[int, str]:
 
 
 # ---------------------------------------------------------------------------
-# 3. Query Execution with pom.xml Priority Boosting
+# 4. Query Execution & HTML UI
 # ---------------------------------------------------------------------------
 def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[int]):
     terms = [t.strip() for t in q.split() if t.strip()]
@@ -306,7 +398,6 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
 
     jar_hits, class_hits, method_hits = [], [], []
 
-    # JAR search
     if mode in ("auto", "jar"):
         where = " AND ".join(["path LIKE ?"] * len(terms))
         params = [f"%{t}%" for t in terms]
@@ -314,7 +405,6 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
         rows.sort(key=lambda r: (0 if r[0] in pom_jar_ids else 1, r[1]))
         jar_hits = rows
 
-    # Class search
     if mode in ("auto", "class"):
         where = " AND ".join(["(c.fqcn LIKE ? OR j.short_path LIKE ?)"] * len(terms))
         params = []
@@ -340,7 +430,6 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
         )
         class_hits = rows
 
-    # Method / member search
     if mode == "method":
         meth_term = terms[0]
         extra = terms[1:]
@@ -377,11 +466,18 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
     return jar_hits, class_hits, method_hits
 
 
-def render_page(conn: sqlite3.Connection, q: str, mode: str, pom_path: str, pom_jar_ids: set[int]) -> str:
+def render_page(
+    conn: sqlite3.Connection,
+    q: str,
+    mode: str,
+    pom_path: str,
+    pom_source: str,
+    pom_jar_ids: set[int],
+) -> str:
     jar_hits, class_hits, method_hits = run_queries(conn, q, mode, pom_jar_ids)
 
     def badge(jid: int) -> str:
-        return '<span class="pom-badge">pom.xml</span> ' if jid in pom_jar_ids else ""
+        return '<span class="pom-badge">project dep</span> ' if jid in pom_jar_ids else ""
 
     sections = []
     if method_hits:
@@ -420,7 +516,8 @@ def render_page(conn: sqlite3.Connection, q: str, mode: str, pom_path: str, pom_
         )
 
     pom_note = (
-        f'<p class="pom-info">Active <code>pom.xml</code>: <code>{html.escape(pom_path)}</code> '
+        f'<p class="pom-info">Project POM: <code>{html.escape(pom_path)}</code> '
+        f'via <strong>{html.escape(pom_source)}</strong> '
         f'({len(pom_jar_ids)} matching Javadoc JAR(s) prioritized)</p>'
         if pom_path
         else ""
@@ -490,7 +587,7 @@ def main():
         print(f"SQLite index synced ({len(jar_map)} JARs cached at {args.cache}).")
         return
 
-    pom_deps = parse_pom_dependencies(args.pom)
+    pom_deps, pom_source = get_project_dependencies(conn, args.pom)
     pom_jar_ids = {jid for jid, path in jar_map.items() if jar_matches_pom(path, pom_deps)}
 
     raw_query = " ".join(args.terms).strip()
@@ -512,7 +609,7 @@ def main():
                 q = params.get("q", [raw_query])[0].strip()
                 m = params.get("mode", [args.mode])[0].strip()
                 with db_lock:
-                    body = render_page(conn, q, m, args.pom, pom_jar_ids).encode("utf-8")
+                    body = render_page(conn, q, m, args.pom, pom_source, pom_jar_ids).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -554,7 +651,6 @@ def main():
     base_url = f"http://127.0.0.1:{actual_port}"
     target_url = f"{base_url}/?q={urllib.parse.quote(raw_query)}&mode={urllib.parse.quote(args.mode)}"
 
-    # Direct jump logic (prioritizing pom.xml matches if multiple versions exist)
     with db_lock:
         jar_hits, class_hits, method_hits = run_queries(conn, raw_query, args.mode, pom_jar_ids)
 
