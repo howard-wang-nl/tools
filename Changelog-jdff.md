@@ -363,3 +363,35 @@ Run **`jdff --rebuild`** once to re-index your existing Spark/Scaladoc JARs with
 * `jdff awaitTermination` finds both `org.apache.spark.streaming.StreamingContext` and `org.apache.spark.streaming.api.java.JavaStreamingContext`.
 * `jdff --fetch` downloads any missing `*-javadoc.jar` artifacts for your current `pom.xml` via Maven (`./mvnw` or `mvn`) and indexes them immediately.
 
+## Improve: Add link to browse source code
+
+in source jar in the class/method Javadoc page, or if not possible, link to
+source jar content in the search result page. Best with syntax highlighting.
+
+To support browsing source code with syntax highlighting both **from the search results page** and **directly inside every Javadoc class/method page**, we can extend `jdff-server.py` (the Bash `/usr/local/bin/jdff` script stays untouched, with `--fetch` now optionally resolving `-Dclassifier=sources` too if desired).
+
+### How It Works
+
+1. **Matching `*-sources.jar` Discovery & Indexing:**
+* Alongside `*-javadoc.jar`, `discover_sources_jars()` scans `~/.m2/repository` and `~/.ivy2/{cache,local}` for `*-sources.jar` files and indexes every `.java`, `.scala`, `.kt`, and `.groovy` file path into SQLite (`sources_jars` and `source_files` tables).
+* When resolving a source file for a Javadoc class (`org.apache.spark.sql.Dataset`), `jdff` prefers the `*-sources.jar` from the **exact same artifact directory/version** as the Javadoc JAR, falling back to any matching FQCN across cached source JARs.
+
+2. **Direct Injection Inside Every Javadoc HTML Page (`/jar/<id>/<class>.html`):**
+* When serving any `.html` file from a Javadoc JAR, the HTTP handler checks if a matching source file exists in `*-sources.jar` and injects a floating **`[View Source: ClassName.java]`** toolbar button into the top-right of the Javadoc page (using `<body>` / `<html>` injection so it works cleanly across Java 8, Java 11+, and Scaladoc frames).
+* Clicking it—or clicking the **`[source]`** badge on the search results page—opens `/src/<src_jar_id>/<path/to/File.java>?member=<methodName>`.
+
+3. **Syntax-Highlighted Source Viewer (`/src/...`) with Line-Level Method Jump:**
+* Renders the `.java` / `.scala` / `.kt` file with line numbers (`#L142`), dark/light readable styling, and **zero external CDN dependencies** (pure Python regex tokenizer with keyword, annotation, string, comment, number, and type highlighting—so it works 100% offline).
+* When opened from a method/member search hit (`?member=awaitTermination`), it automatically locates the method/def declaration line in the source file, highlights that line, and scrolls straight to it.
+
+---
+### Updated `/usr/local/bin/jdff-server.py`
+
+Replace `/usr/local/bin/jdff-server.py` with the following and run **`jdff --rebuild`** once to index your cached `*-sources.jar` files:
+
+### What You Get Now
+
+* **Inside any Javadoc page:** A floating **`📄 View Source (JavaStreamingContext.java)`** button appears in the top-right corner of the Javadoc class page whenever a matching `*-sources.jar` exists in `~/.m2` or `~/.ivy2`.
+* **In search results:** Every matched class and method displays a clickable **`[source]`** badge right next to the class name; clicking it from a method hit opens the syntax-highlighted `.java` / `.scala` file and scrolls straight to the method definition line.
+* **With `jdff --fetch`:** Downloads both `-Dclassifier=javadoc` and `-Dclassifier=sources` for your active Maven module so source browsing works even for dependencies whose sources weren't cached yet.
+

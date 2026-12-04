@@ -35,6 +35,8 @@ IGNORED_HTML = {
     "serialized-form.html", "overview-frame.html"
 }
 
+SOURCE_EXTS = (".java", ".scala", ".kt", ".groovy")
+
 
 def shorten_path(p: str) -> str:
     for prefix in ("/.ivy2/cache/", "/.ivy2/local/", "/.m2/repository/"):
@@ -45,7 +47,7 @@ def shorten_path(p: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1. SQLite Cache Initialization
+# 1. SQLite Cache Initialization (Javadoc JARs + Sources JARs)
 # ---------------------------------------------------------------------------
 def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
@@ -78,6 +80,19 @@ def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
             href TEXT NOT NULL,
             FOREIGN KEY(jar_id) REFERENCES jars(id) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS source_jars (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT UNIQUE NOT NULL,
+            short_path TEXT NOT NULL,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS source_files (
+            src_jar_id INTEGER NOT NULL,
+            fqcn TEXT NOT NULL,
+            inner_path TEXT NOT NULL,
+            FOREIGN KEY(src_jar_id) REFERENCES source_jars(id) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS pom_snapshots (
             pom_key TEXT PRIMARY KEY,
             chain_fingerprint TEXT NOT NULL,
@@ -90,6 +105,8 @@ def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_members_name ON members(member_name COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS idx_members_fqcn ON members(fqcn COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS idx_members_jar ON members(jar_id);
+        CREATE INDEX IF NOT EXISTS idx_src_fqcn ON source_files(fqcn);
+        CREATE INDEX IF NOT EXISTS idx_src_jar ON source_files(src_jar_id);
         """
     )
     conn.execute("PRAGMA foreign_keys=ON;")
@@ -97,7 +114,7 @@ def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
 
 
 # ---------------------------------------------------------------------------
-# 2. Multi-Module Maven Resolution & --fetch Javadoc Downloader
+# 2. Multi-Module Maven Resolution & --fetch Downloader (Javadoc + Sources)
 # ---------------------------------------------------------------------------
 def collect_pom_chain(module_pom: str, root_pom: str) -> list[str]:
     if not module_pom or not os.path.isfile(module_pom):
@@ -135,7 +152,6 @@ def compute_chain_fingerprint(pom_chain: list[str]) -> str:
 
 
 def find_mvn_executable(module_pom: str, root_pom: str) -> str | None:
-    """Prefer ./mvnw in root or module directory before falling back to system mvn."""
     for pom in (root_pom, module_pom):
         if pom:
             mvnw = os.path.join(os.path.dirname(os.path.abspath(pom)), "mvnw")
@@ -145,7 +161,7 @@ def find_mvn_executable(module_pom: str, root_pom: str) -> str | None:
 
 
 def fetch_javadocs_via_mvn(module_pom: str, root_pom: str) -> bool:
-    """Run `mvn dependency:resolve -Dclassifier=javadoc` to download missing Javadoc JARs."""
+    """Download missing *-javadoc.jar and *-sources.jar files via Maven."""
     if not module_pom or not os.path.isfile(module_pom):
         print("No pom.xml found in current or parent directories; cannot run --fetch.", file=sys.stderr)
         return False
@@ -159,34 +175,37 @@ def fetch_javadocs_via_mvn(module_pom: str, root_pom: str) -> bool:
     abs_root = os.path.abspath(root_pom) if root_pom else abs_mod
     is_multimodule = abs_root != abs_mod and os.path.isfile(abs_root)
 
-    if is_multimodule:
-        work_dir = os.path.dirname(abs_root)
-        rel_mod = os.path.relpath(os.path.dirname(abs_mod), work_dir)
-        cmd = [
-            mvn_bin, "-B",
-            "-f", abs_root,
-            "-pl", rel_mod,
-            "org.apache.maven.plugins:maven-dependency-plugin:resolve",
-            "-Dclassifier=javadoc",
-            "-DincludeScope=test",
-        ]
-    else:
-        work_dir = os.path.dirname(abs_mod)
-        cmd = [
-            mvn_bin, "-B",
-            "-f", abs_mod,
-            "org.apache.maven.plugins:maven-dependency-plugin:resolve",
-            "-Dclassifier=javadoc",
-            "-DincludeScope=test",
-        ]
+    ok = True
+    for classifier in ("javadoc", "sources"):
+        if is_multimodule:
+            work_dir = os.path.dirname(abs_root)
+            rel_mod = os.path.relpath(os.path.dirname(abs_mod), work_dir)
+            cmd = [
+                mvn_bin, "-B",
+                "-f", abs_root,
+                "-pl", rel_mod,
+                "org.apache.maven.plugins:maven-dependency-plugin:resolve",
+                f"-Dclassifier={classifier}",
+                "-DincludeScope=test",
+            ]
+        else:
+            work_dir = os.path.dirname(abs_mod)
+            cmd = [
+                mvn_bin, "-B",
+                "-f", abs_mod,
+                "org.apache.maven.plugins:maven-dependency-plugin:resolve",
+                f"-Dclassifier={classifier}",
+                "-DincludeScope=test",
+            ]
 
-    print(f"Downloading missing Javadoc JARs via: {' '.join(cmd)}")
-    try:
-        proc = subprocess.run(cmd, cwd=work_dir, text=True, timeout=180)
-        return proc.returncode == 0
-    except Exception as exc:
-        print(f"Maven --fetch failed: {exc}", file=sys.stderr)
-        return False
+        print(f"Downloading missing *-{classifier}.jar files via Maven...")
+        try:
+            proc = subprocess.run(cmd, cwd=work_dir, text=True, timeout=180)
+            ok = ok and (proc.returncode == 0)
+        except Exception as exc:
+            print(f"Maven --fetch ({classifier}) failed: {exc}", file=sys.stderr)
+            ok = False
+    return ok
 
 
 def parse_mvn_output(stdout: str) -> list[tuple[str, str, str]]:
@@ -416,27 +435,36 @@ def jar_matches_pom(jar_path: str, pom_deps: list[tuple[str, str, str]]) -> bool
 
 
 # ---------------------------------------------------------------------------
-# 3. Javadoc JAR Discovery & SQLite Indexing (Java 8/11+ & Scaladoc Support)
+# 3. Javadoc & Sources JAR Discovery + SQLite Indexing
 # ---------------------------------------------------------------------------
-def discover_jars() -> dict[str, tuple[float, int]]:
-    found: dict[str, tuple[float, int]] = {}
+def discover_archives() -> tuple[dict[str, tuple[float, int]], dict[str, tuple[float, int]]]:
+    javadoc_jars: dict[str, tuple[float, int]] = {}
+    sources_jars: dict[str, tuple[float, int]] = {}
+
     for base in REPO_DIRS:
         if not os.path.isdir(base):
             continue
         for root, _, files in os.walk(base):
             for fn in files:
-                if fn.lower().endswith("-javadoc.jar"):
+                low = fn.lower()
+                if low.endswith("-javadoc.jar"):
                     full = os.path.join(root, fn)
                     try:
                         st = os.stat(full)
-                        found[full] = (st.st_mtime, st.st_size)
+                        javadoc_jars[full] = (st.st_mtime, st.st_size)
                     except OSError:
                         pass
-    return found
+                elif low.endswith("-sources.jar") or low.endswith("-src.jar"):
+                    full = os.path.join(root, fn)
+                    try:
+                        st = os.stat(full)
+                        sources_jars[full] = (st.st_mtime, st.st_size)
+                    except OSError:
+                        pass
+    return javadoc_jars, sources_jars
 
 
 def format_anchor_label(anchor: str) -> str:
-    """Normalize Java 8 ('awaitTermination-long-') and Scaladoc ('awaitTermination():Unit') anchors."""
     if "(" in anchor:
         return anchor
     if "-" in anchor:
@@ -450,10 +478,7 @@ def format_anchor_label(anchor: str) -> str:
 def extract_jar_metadata(jar_path: str):
     classes = []
     members = []
-    # Supports Java 8 ('foo-int-'), Java 11+ ('foo(int)'), and Scaladoc ('foo(x:Int):Unit')
     anchor_re = re.compile(r'(?:id|name)=["\']([A-Za-z0-9_.$(),\[\]<>?: =+-]+)["\']')
-    # Also capture inherited member links inside Java/Scaladoc class pages:
-    # e.g. <a href="StreamingContext.html#awaitTermination():Unit">awaitTermination</a>
     inherited_link_re = re.compile(
         r'<a\s+[^>]*href=["\']([^"\'#]+\.html)#([^"\']+)["\'][^>]*>([A-Za-z0-9_$]+)</a>',
         re.IGNORECASE,
@@ -500,19 +525,16 @@ def extract_jar_metadata(jar_path: str):
                     content = zf.read(inner).decode("utf-8", errors="ignore")
                     seen = set()
 
-                    # 1. Direct anchors defined on this class/object
                     for m in anchor_re.finditer(content):
                         anc = html.unescape(m.group(1)).strip()
                         if not anc or anc in seen or anc.startswith(skip_prefixes):
                             continue
-                        # Skip Scaladoc structural section IDs
                         if anc in ("index", "content", "signature", "comment", "constructors", "values", "members"):
                             continue
                         seen.add(anc)
                         display_label = format_anchor_label(anc)
                         members.append((fqcn, display_label, f"{inner}#{urllib.parse.quote(anc, safe='():,')}"))
 
-                    # 2. Inherited method links (e.g. JavaStreamingContext linking to StreamingContext#awaitTermination)
                     base_dir = posixpath.dirname(inner)
                     for lm in inherited_link_re.finditer(content):
                         rel_target, raw_frag, link_text = lm.group(1), html.unescape(lm.group(2)), lm.group(3)
@@ -531,30 +553,44 @@ def extract_jar_metadata(jar_path: str):
     return jar_path, classes, members
 
 
-def sync_cache(conn: sqlite3.Connection) -> dict[int, str]:
-    disk_jars = discover_jars()
-    cached = {
+def extract_sources_metadata(src_jar_path: str):
+    files = []
+    try:
+        with zipfile.ZipFile(src_jar_path, "r") as zf:
+            for name in zf.namelist():
+                for ext in SOURCE_EXTS:
+                    if name.endswith(ext):
+                        fqcn = name[: -len(ext)].replace("/", ".")
+                        files.append((fqcn, name))
+                        break
+    except Exception:
+        pass
+    return src_jar_path, files
+
+
+def sync_cache(conn: sqlite3.Connection) -> tuple[dict[int, str], dict[int, str]]:
+    disk_jars, disk_src_jars = discover_archives()
+
+    # 1. Sync Javadoc JARs
+    cached_jars = {
         row[1]: (row[0], row[2], row[3])
         for row in conn.execute("SELECT id, path, mtime, size FROM jars")
     }
+    removed_jids = [cid for path, (cid, _, _) in cached_jars.items() if path not in disk_jars]
+    if removed_jids:
+        conn.executemany("DELETE FROM jars WHERE id = ?", [(i,) for i in removed_jids])
 
-    removed_ids = [cid for path, (cid, _, _) in cached.items() if path not in disk_jars]
-    if removed_ids:
-        conn.executemany("DELETE FROM jars WHERE id = ?", [(i,) for i in removed_ids])
-
-    to_index = [
-        path
-        for path, (mtime, size) in disk_jars.items()
-        if path not in cached or cached[path][1] != mtime or cached[path][2] != size
+    to_index_jars = [
+        p for p, (mt, sz) in disk_jars.items()
+        if p not in cached_jars or cached_jars[p][1] != mt or cached_jars[p][2] != sz
     ]
-
-    if to_index:
-        print(f"Indexing {len(to_index)} new/updated Javadoc JAR(s) into SQLite cache...")
+    if to_index_jars:
+        print(f"Indexing {len(to_index_jars)} new/updated Javadoc JAR(s)...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            for jar_path, classes, members in pool.map(extract_jar_metadata, to_index):
+            for jar_path, classes, members in pool.map(extract_jar_metadata, to_index_jars):
                 mtime, size = disk_jars[jar_path]
-                if jar_path in cached:
-                    jar_id = cached[jar_path][0]
+                if jar_path in cached_jars:
+                    jar_id = cached_jars[jar_path][0]
                     conn.execute("DELETE FROM classes WHERE jar_id = ?", (jar_id,))
                     conn.execute("DELETE FROM members WHERE jar_id = ?", (jar_id,))
                     conn.execute(
@@ -578,13 +614,244 @@ def sync_cache(conn: sqlite3.Connection) -> dict[int, str]:
                         "INSERT INTO members (jar_id, fqcn, member_name, href) VALUES (?, ?, ?, ?)",
                         [(jar_id, f, m, h) for f, m, h in members],
                     )
-        conn.commit()
 
-    return {row[0]: row[1] for row in conn.execute("SELECT id, path FROM jars")}
+    # 2. Sync Sources JARs
+    cached_srcs = {
+        row[1]: (row[0], row[2], row[3])
+        for row in conn.execute("SELECT id, path, mtime, size FROM source_jars")
+    }
+    removed_sids = [cid for path, (cid, _, _) in cached_srcs.items() if path not in disk_src_jars]
+    if removed_sids:
+        conn.executemany("DELETE FROM source_jars WHERE id = ?", [(i,) for i in removed_sids])
+
+    to_index_srcs = [
+        p for p, (mt, sz) in disk_src_jars.items()
+        if p not in cached_srcs or cached_srcs[p][1] != mt or cached_srcs[p][2] != sz
+    ]
+    if to_index_srcs:
+        print(f"Indexing {len(to_index_srcs)} new/updated Sources JAR(s)...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for src_path, files in pool.map(extract_sources_metadata, to_index_srcs):
+                mtime, size = disk_src_jars[src_path]
+                if src_path in cached_srcs:
+                    src_id = cached_srcs[src_path][0]
+                    conn.execute("DELETE FROM source_files WHERE src_jar_id = ?", (src_id,))
+                    conn.execute(
+                        "UPDATE source_jars SET mtime = ?, size = ?, short_path = ? WHERE id = ?",
+                        (mtime, size, shorten_path(src_path), src_id),
+                    )
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO source_jars (path, short_path, mtime, size) VALUES (?, ?, ?, ?)",
+                        (src_path, shorten_path(src_path), mtime, size),
+                    )
+                    src_id = cur.lastrowid
+
+                if files:
+                    conn.executemany(
+                        "INSERT INTO source_files (src_jar_id, fqcn, inner_path) VALUES (?, ?, ?)",
+                        [(src_id, f, p) for f, p in files],
+                    )
+
+    conn.commit()
+    jar_map = {row[0]: row[1] for row in conn.execute("SELECT id, path FROM jars")}
+    src_jar_map = {row[0]: row[1] for row in conn.execute("SELECT id, path FROM source_jars")}
+    return jar_map, src_jar_map
+
+
+def lookup_source_link(
+    conn: sqlite3.Connection,
+    fqcn: str,
+    javadoc_jar_path: str = "",
+    member_hint: str = "",
+) -> tuple[int, str, str] | None:
+    """
+    Find best matching (src_jar_id, inner_path, url) for a given FQCN (handles Scala companion '$' and inner classes).
+    Prioritizes the *-sources.jar sitting in the exact same artifact directory/version as javadoc_jar_path.
+    """
+    candidates = [fqcn.rstrip("$")]
+    if "$" in candidates[0]:
+        candidates.append(candidates[0].split("$", 1)[0])
+
+    expected_src_path = ""
+    if javadoc_jar_path.endswith("-javadoc.jar"):
+        expected_src_path = javadoc_jar_path[: -len("-javadoc.jar")] + "-sources.jar"
+    expected_dir = os.path.dirname(javadoc_jar_path) if javadoc_jar_path else ""
+
+    for cand in candidates:
+        rows = conn.execute(
+            """
+            SELECT sf.src_jar_id, sf.inner_path, sj.path
+            FROM source_files sf
+            JOIN source_jars sj ON sf.src_jar_id = sj.id
+            WHERE sf.fqcn = ?
+            """,
+            (cand,),
+        ).fetchall()
+        if rows:
+            rows.sort(
+                key=lambda r: (
+                    0 if r[2] == expected_src_path else 1,
+                    0 if expected_dir and os.path.dirname(r[2]) == expected_dir else 1,
+                    r[2],
+                )
+            )
+            src_id, inner_path, _ = rows[0]
+            url = f"/src/{src_id}/{inner_path}"
+            if member_hint:
+                clean_m = member_hint.split("(", 1)[0].split(":", 1)[0].strip()
+                if clean_m:
+                    url += f"?member={urllib.parse.quote(clean_m)}"
+            return src_id, inner_path, url
+    return None
 
 
 # ---------------------------------------------------------------------------
-# 4. Order-Independent Query Execution & HTML UI
+# 4. Syntax-Highlighted Source Code Viewer (Offline Java / Scala / Kotlin)
+# ---------------------------------------------------------------------------
+TOKEN_RE = re.compile(
+    r"(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)"
+    r"|(?P<string>\"\"\"[\s\S]*?\"\"\"|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*')"
+    r"|(?P<annot>@[A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?P<kw>\b(?:abstract|as|assert|boolean|break|byte|case|catch|char|class|const|continue|"
+    r"def|default|do|double|else|enum|extends|false|final|finally|float|for|fun|goto|if|"
+    r"implements|implicit|import|in|instanceof|int|interface|is|lazy|long|match|native|new|"
+    r"null|object|override|package|private|protected|public|return|sealed|short|static|"
+    r"strictfp|super|switch|synchronized|this|throw|throws|trait|transient|true|try|type|"
+    r"val|var|void|volatile|while|with|yield)\b)"
+    r"|(?P<type>\b[A-Z][A-Za-z0-9_]*\b)"
+    r"|(?P<num>\b0x[0-9a-fA-F_]+|\b\d[\d_.]*[fFdDlL]?\b)"
+)
+
+
+def highlight_code(source_text: str) -> list[str]:
+    """Return syntax-highlighted HTML strings per line."""
+    out: list[str] = []
+    pos = 0
+    for m in TOKEN_RE.finditer(source_text):
+        if m.start() > pos:
+            out.append(html.escape(source_text[pos : m.start()]))
+        kind = m.lastgroup
+        tok = html.escape(m.group(0))
+        if kind == "comment":
+            out.append(f'<span class="tok-c">{tok}</span>')
+        elif kind == "string":
+            out.append(f'<span class="tok-s">{tok}</span>')
+        elif kind == "annot":
+            out.append(f'<span class="tok-a">{tok}</span>')
+        elif kind == "kw":
+            out.append(f'<span class="tok-k">{tok}</span>')
+        elif kind == "type":
+            out.append(f'<span class="tok-t">{tok}</span>')
+        elif kind == "num":
+            out.append(f'<span class="tok-n">{tok}</span>')
+        else:
+            out.append(tok)
+        pos = m.end()
+    if pos < len(source_text):
+        out.append(html.escape(source_text[pos:]))
+    return "".join(out).splitlines()
+
+
+def find_member_line(lines: list[str], member_name: str) -> int | None:
+    """Locate 1-based line number of a method/def/val declaration in Java or Scala source."""
+    if not member_name:
+        return None
+    esc = re.escape(member_name)
+    # Scala: def foo( / val foo / var foo ; Java: <retType> foo(
+    decl_re = re.compile(rf"\b(?:def|val|var)\s+{esc}\b|\b{esc}\s*\(")
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.lstrip()
+        if stripped.startswith(("//", "/*", "*")):
+            continue
+        if decl_re.search(line):
+            return idx
+    return None
+
+
+def render_source_page(src_jar_short: str, inner_path: str, raw_code: str, member_hint: str) -> str:
+    raw_lines = raw_code.splitlines()
+    hl_lines = highlight_code(raw_code)
+    target_line = find_member_line(raw_lines, member_hint)
+
+    rows = []
+    for idx, line_html in enumerate(hl_lines, start=1):
+        hl_cls = ' class="hl-line"' if idx == target_line else ""
+        rows.append(
+            f'<tr id="L{idx}"{hl_cls}>'
+            f'<td class="ln"><a href="#L{idx}">{idx}</a></td>'
+            f'<td class="code">{line_html or " "}</td>'
+            f"</tr>"
+        )
+
+    jump_script = (
+        f"<script>document.getElementById('L{target_line}')?.scrollIntoView({{block:'center'}});</script>"
+        if target_line
+        else ""
+    )
+    member_banner = (
+        f' &middot; jumped to <code>{html.escape(member_hint)}</code> (line {target_line})'
+        if target_line
+        else ""
+    )
+
+    return f"""<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>{html.escape(os.path.basename(inner_path))} - Source</title>
+  <style>
+    body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0d1117; color: #c9d1d9; }}
+    .topbar {{ position: sticky; top: 0; z-index: 10; background: #161b22; border-bottom: 1px solid #30363d; padding: 10px 18px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; }}
+    .topbar code {{ background: #21262d; padding: 2px 6px; border-radius: 4px; color: #79c0ff; }}
+    table {{ width: 100%; border-collapse: collapse; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; line-height: 1.5; }}
+    td.ln {{ width: 54px; text-align: right; padding: 0 12px; user-select: none; color: #6e7681; border-right: 1px solid #21262d; vertical-align: top; }}
+    td.ln a {{ color: inherit; text-decoration: none; }}
+    td.ln a:hover {{ color: #c9d1d9; }}
+    td.code {{ padding: 0 16px; white-space: pre; }}
+    tr:target, tr.hl-line {{ background: rgba(210, 153, 34, 0.22); }}
+    .tok-c {{ color: #8b949e; font-style: italic; }}
+    .tok-s {{ color: #a5d6ff; }}
+    .tok-a {{ color: #d2a8ff; }}
+    .tok-k {{ color: #ff7b72; font-weight: 600; }}
+    .tok-t {{ color: #79c0ff; }}
+    .tok-n {{ color: #79c0ff; }}
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div><strong>{html.escape(inner_path)}</strong>{member_banner}</div>
+    <div><code>{html.escape(src_jar_short)}</code></div>
+  </div>
+  <table><tbody>{''.join(rows)}</tbody></table>
+  {jump_script}
+</body>
+</html>"""
+
+
+def inject_source_toolbar(html_bytes: bytes, source_url: str, label: str) -> bytes:
+    """Inject a compact floating 'View Source' button into any Javadoc HTML page."""
+    text = html_bytes.decode("utf-8", errors="replace")
+    bar = (
+        f'<div id="jdff-src-bar" style="position:fixed;top:8px;right:14px;z-index:99999;'
+        f'background:#1f2328;color:#fff;padding:5px 11px;border-radius:6px;'
+        f'font:600 12px -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;'
+        f'box-shadow:0 2px 8px rgba(0,0,0,0.25);">'
+        f'<a href="{html.escape(source_url)}" target="_blank" '
+        f'style="color:#58a6ff;text-decoration:none;">&#128196; View Source ({html.escape(label)})</a>'
+        f'</div>'
+    )
+    if "</body>" in text:
+        text = text.replace("</body>", bar + "</body>", 1)
+    elif "</html>" in text:
+        text = text.replace("</html>", bar + "</html>", 1)
+    else:
+        text += bar
+    return text.encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 5. Order-Independent Query Execution & Search Results UI
 # ---------------------------------------------------------------------------
 def expand_query_tokens(q: str) -> list[str]:
     raw_parts = [t.strip() for t in q.split() if t.strip()]
@@ -621,7 +888,7 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
             params.extend([f"%{t}%", f"%{t}%"])
         rows = conn.execute(
             f"""
-            SELECT c.jar_id, j.short_path, c.fqcn, c.simple_name, c.inner_path
+            SELECT c.jar_id, j.short_path, c.fqcn, c.simple_name, c.inner_path, j.path
             FROM classes c
             JOIN jars j ON c.jar_id = j.id
             WHERE {where}
@@ -649,7 +916,7 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
 
         rows = conn.execute(
             f"""
-            SELECT m.jar_id, j.short_path, m.fqcn, m.member_name, m.href
+            SELECT m.jar_id, j.short_path, m.fqcn, m.member_name, m.href, j.path
             FROM members m
             JOIN jars j ON m.jar_id = j.id
             WHERE {' AND '.join(all_clauses)} AND {any_member_clause}
@@ -690,20 +957,27 @@ def render_page(
     def badge(jid: int) -> str:
         return '<span class="pom-badge">project dep</span> ' if jid in pom_jar_ids else ""
 
+    def src_tag(fqcn: str, jpath: str, member: str = "") -> str:
+        found = lookup_source_link(conn, fqcn, jpath, member)
+        if not found:
+            return ""
+        return f' <a class="src-badge" href="{html.escape(found[2])}" target="_blank">[source]</a>'
+
     sections = []
     if method_hits:
         items = [
             f'<li>{badge(jid)}<a href="/jar/{jid}/{href}" target="_blank"><strong>{html.escape(mname)}</strong></a> '
-            f'in <code>{html.escape(fqcn)}</code> <small>({html.escape(short)})</small></li>'
-            for jid, short, fqcn, mname, href in method_hits[:250]
+            f'in <code>{html.escape(fqcn)}</code>{src_tag(fqcn, jpath, mname)} '
+            f'<small>({html.escape(short)})</small></li>'
+            for jid, short, fqcn, mname, href, jpath in method_hits[:250]
         ]
         sections.append(f"<h3>Method / Member Matches ({len(method_hits)})</h3><ol>{''.join(items)}</ol>")
 
     if class_hits:
         items = [
-            f'<li>{badge(jid)}<a href="/jar/{jid}/{inner}" target="_blank"><strong>{html.escape(fqcn)}</strong></a> '
-            f'<small>({html.escape(short)})</small></li>'
-            for jid, short, fqcn, _, inner in class_hits[:250]
+            f'<li>{badge(jid)}<a href="/jar/{jid}/{inner}" target="_blank"><strong>{html.escape(fqcn)}</strong></a>'
+            f'{src_tag(fqcn, jpath)} <small>({html.escape(short)})</small></li>'
+            for jid, short, fqcn, _, inner, jpath in class_hits[:250]
         ]
         sections.append(f"<h3>Class Matches ({len(class_hits)})</h3><ol>{''.join(items)}</ol>")
 
@@ -757,6 +1031,7 @@ def render_page(
     a {{ text-decoration: none; color: #0366d6; }}
     a:hover {{ text-decoration: underline; }}
     .pom-badge {{ background: #2ea44f; color: #fff; font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 4px; vertical-align: middle; }}
+    .src-badge {{ background: #f1f8ff; color: #0366d6; border: 1px solid #c8e1ff; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px; margin-left: 4px; }}
     .pom-info {{ font-size: 13px; color: #444; margin-top: -6px; margin-bottom: 16px; }}
   </style>
 </head>
@@ -873,14 +1148,16 @@ def main():
         fetch_javadocs_via_mvn(args.pom, args.root_pom)
 
     conn = init_db(args.cache, rebuild=bool(args.rebuild))
-    jar_map = sync_cache(conn)
+    jar_map, src_jar_map = sync_cache(conn)
 
     if not jar_map:
         print("No *-javadoc.jar files found in ~/.ivy2 or ~/.m2.", file=sys.stderr)
         sys.exit(1)
 
     if not args.terms:
-        print(f"SQLite index synced ({len(jar_map)} JARs cached at {args.cache}).")
+        print(
+            f"SQLite index synced ({len(jar_map)} Javadoc JARs, {len(src_jar_map)} Sources JARs cached at {args.cache})."
+        )
         return
 
     pom_deps, pom_source = get_project_dependencies(conn, args.pom, args.root_pom)
@@ -901,6 +1178,7 @@ def main():
             path = urllib.parse.unquote(parsed.path)
             params = urllib.parse.parse_qs(parsed.query)
 
+            # 1. Search Results Page
             if path in ("", "/"):
                 q = params.get("q", [raw_query])[0].strip()
                 m = params.get("mode", [args.mode])[0].strip()
@@ -915,6 +1193,36 @@ def main():
                 self.wfile.write(body)
                 return
 
+            # 2. Syntax-Highlighted Source Code Viewer: /src/<src_jar_id>/<inner_path>?member=<name>
+            if path.startswith("/src/"):
+                parts = path.split("/", 3)
+                if len(parts) < 4 or not parts[2].isdigit() or int(parts[2]) not in src_jar_map:
+                    self.send_error(404, "Sources JAR not found")
+                    return
+                src_file = src_jar_map[int(parts[2])]
+                inner = parts[3]
+                member_hint = params.get("member", [""])[0].strip()
+                try:
+                    with zipfile.ZipFile(src_file, "r") as zf:
+                        raw_code = zf.read(inner).decode("utf-8", errors="replace")
+                except KeyError:
+                    self.send_error(404, f"Source file not found in JAR: {inner}")
+                    return
+                except Exception as exc:
+                    self.send_error(500, str(exc))
+                    return
+
+                body = render_source_page(
+                    shorten_path(src_file), inner, raw_code, member_hint
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            # 3. Javadoc JAR Content (+ automatic 'View Source' toolbar injection on class HTML pages)
             if path.startswith("/jar/"):
                 parts = path.split("/", 3)
                 if len(parts) < 3 or not parts[2].isdigit() or int(parts[2]) not in jar_map:
@@ -935,6 +1243,21 @@ def main():
                     return
 
                 ctype, _ = mimetypes.guess_type(inner)
+                base_name = inner.rsplit("/", 1)[-1]
+                if (
+                    inner.endswith(".html")
+                    and base_name not in IGNORED_HTML
+                    and not base_name.startswith("index-")
+                    and "/class-use/" not in inner
+                ):
+                    fqcn = inner[:-5].replace("/", ".")
+                    with db_lock:
+                        src_info = lookup_source_link(conn, fqcn, jar_file)
+                    if src_info:
+                        data = inject_source_toolbar(
+                            data, src_info[2], os.path.basename(src_info[1])
+                        )
+
                 self.send_response(200)
                 self.send_header("Content-Type", ctype or "application/octet-stream")
                 self.send_header("Content-Length", str(len(data)))
@@ -956,7 +1279,7 @@ def main():
     )
     target_url = direct_url or f"{base_url}/?q={urllib.parse.quote(raw_query)}&mode={urllib.parse.quote(args.mode)}"
 
-    print(f"Serving {len(jar_map)} cached JAR(s) -> {target_url}")
+    print(f"Serving {len(jar_map)} Javadoc JAR(s) & {len(src_jar_map)} Sources JAR(s) -> {target_url}")
 
     browser = os.environ.get("JDFF_BROWSER", "").strip()
     if sys.platform == "darwin":
