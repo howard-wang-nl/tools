@@ -251,3 +251,46 @@ Replace `/usr/local/bin/jdff-server.py` with the following (your `/usr/local/bin
 * `jdff Dataset` jumps straight to `Dataset.html` when unambiguously matched.
 * `jdff fitTransform` finds no class named `fitTransform`, falls through to method matches, and jumps directly to the `#fitTransform` anchor if unique (or displays both **Class Matches** and **Method / Member Matches** on the results page when multiple matches exist).
 
+## Fix: `jdff ClassName methodName` failed to find method
+
+### Root Cause of the Bug
+
+Look at how `run_queries()` in `jdff-server.py` handled `jdff JavaStreamingContext awaitTermination`:
+
+```python
+meth_term = terms[0]   # <-- Took terms[0] = "JavaStreamingContext" as the method name!
+extra = terms[1:]      # <-- Put "awaitTermination" as the class/JAR filter!
+
+```
+
+When you typed `jdff JavaStreamingContext awaitTermination` (Class first, Method second—which is the most natural way to write it!), `run_queries()` hardcoded `terms[0]` as `member_name` and treated `terms[1]` as the class filter. As a result, it searched for a method named `JavaStreamingContext` inside a class named `awaitTermination`, returning zero results.
+
+Additionally, in older Javadocs (like Spark 2.x/3.x `JavaStreamingContext`), method anchors are often written with parameter signatures (`id="awaitTermination--"`, `name="awaitTermination()"`, or `id="awaitTermination()"`), and sometimes a user passes `ClassName methodName`, `methodName ClassName`, or `ClassName.methodName`.
+
+---
+### How the Fix Works
+
+1. **Order-Independent Token Matching (`auto` and `method` modes):**
+* For any query tokens `[t1, t2, ...]`, instead of assuming `terms[0]` is always the method name:
+* Support `Class.method` syntax anywhere in the query (splitting into class token + method token).
+* Search `members` where **every token** matches *either* `member_name`, `fqcn`, or `short_path` (`AND` across all tokens), while requiring **at least one token** to match `member_name` directly!
+* That means both `jdff JavaStreamingContext awaitTermination` **and** `jdff awaitTermination JavaStreamingContext` match `fqcn LIKE '%JavaStreamingContext%'` AND `member_name LIKE '%awaitTermination%'`.
+
+2. **Improved Anchor Extraction for Spark / Java 8–17 Javadocs:**
+* Updated the fallback HTML anchor regex so anchors like `id="awaitTermination--"` (Java 8 Javadoc style) and `id="awaitTermination()"` (Java 11+ style) are cleanly normalized and indexed under `member_name` while preserving the exact `href` anchor fragment (`#awaitTermination--` or `#awaitTermination()`).
+
+3. **Smart Direct-Jump for Multi-Token Class + Method Queries:**
+* In `pick_direct_url()`, if the query has multiple tokens (like `JavaStreamingContext awaitTermination`) and matches a specific method on that class (`JavaStreamingContext#awaitTermination`), it jumps **straight to `JavaStreamingContext.html#awaitTermination...**` instead of stopping at the class overview page.
+
+---
+
+### Updated `/usr/local/bin/jdff-server.py`
+
+Replace `/usr/local/bin/jdff-server.py` with this fixed version (and run `jdff --rebuild` once if you want existing Java 8 Javadoc anchors re-indexed with the improved parser):
+
+### Next Step
+
+Run **`jdff --rebuild`** once so the SQLite cache re-indexes existing Java 8 Javadocs (such as `spark-streaming_2.12-*-javadoc.jar`) with the updated anchor parser, then test:
+
+* `jdff JavaStreamingContext awaitTermination` (if overloaded—`awaitTermination()` and `awaitTermination(long)`—it shows both overloaded anchors cleanly at the top; if unique, it jumps straight to `#awaitTermination`).
+

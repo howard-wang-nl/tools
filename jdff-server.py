@@ -87,6 +87,7 @@ def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_classes_fqcn ON classes(fqcn COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS idx_classes_jar ON classes(jar_id);
         CREATE INDEX IF NOT EXISTS idx_members_name ON members(member_name COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_members_fqcn ON members(fqcn COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS idx_members_jar ON members(jar_id);
         """
     )
@@ -378,10 +379,23 @@ def discover_jars() -> dict[str, tuple[float, int]]:
     return found
 
 
+def format_anchor_label(anchor: str) -> str:
+    """Turn Java 8 Javadoc anchors like 'awaitTermination-long-' into 'awaitTermination(long)'."""
+    if "(" in anchor:
+        return anchor
+    if "-" in anchor:
+        parts = [p for p in anchor.split("-") if p]
+        if len(parts) == 1:
+            return f"{parts[0]}()"
+        return f"{parts[0]}({', '.join(parts[1:])})"
+    return anchor
+
+
 def extract_jar_metadata(jar_path: str):
     classes = []
     members = []
-    anchor_re = re.compile(r'(?:id|name)=["\']([A-Za-z0-9_.$()-]+)["\']')
+    # Matches id="..." or name="..." including commas/brackets/spaces in method signatures
+    anchor_re = re.compile(r'(?:id|name)=["\']([A-Za-z0-9_.$(),\[\]<>?-]+)["\']')
 
     try:
         with zipfile.ZipFile(jar_path, "r") as zf:
@@ -414,15 +428,22 @@ def extract_jar_metadata(jar_path: str):
                         if inner in name_set:
                             members.append((fqcn, label, f"{inner}#{urllib.parse.quote(url_anchor)}"))
             else:
+                # Fallback for Java 8 / Scaladoc-style Javadoc HTML files
+                skip_prefixes = (
+                    "navbar", "skip", "method.summary", "field.summary",
+                    "constructor.summary", "method.detail", "field.detail",
+                    "constructor.detail", "nested.class", "enum.constant",
+                )
                 for fqcn, _, inner in classes:
                     content = zf.read(inner).decode("utf-8", errors="ignore")
                     seen = set()
                     for m in anchor_re.finditer(content):
                         anc = m.group(1)
-                        if anc in seen or anc.startswith(("navbar", "skip", "method.summary", "field.summary", "constructor.summary")):
+                        if anc in seen or anc.startswith(skip_prefixes):
                             continue
                         seen.add(anc)
-                        members.append((fqcn, anc, f"{inner}#{urllib.parse.quote(anc)}"))
+                        display_label = format_anchor_label(anc)
+                        members.append((fqcn, display_label, f"{inner}#{urllib.parse.quote(anc)}"))
     except Exception:
         pass
 
@@ -482,26 +503,47 @@ def sync_cache(conn: sqlite3.Connection) -> dict[int, str]:
 
 
 # ---------------------------------------------------------------------------
-# 4. Query Execution & HTML UI (`auto` searches classes, methods, and JARs)
+# 4. Order-Independent Query Execution & HTML UI
 # ---------------------------------------------------------------------------
+def expand_query_tokens(q: str) -> list[str]:
+    """Split query on whitespace and dots/hashes (e.g. 'Foo.bar' -> ['Foo', 'bar'])."""
+    raw_parts = [t.strip() for t in q.split() if t.strip()]
+    tokens: list[str] = []
+    for part in raw_parts:
+        if "#" in part:
+            sub = [s for s in part.split("#") if s]
+            tokens.extend(sub)
+        elif "." in part:
+            # Keep dot-separated pieces as individual tokens so both 'org.apache.spark'
+            # and 'JavaStreamingContext.awaitTermination' match cleanly
+            sub = [s for s in part.split(".") if s]
+            tokens.extend(sub)
+        else:
+            tokens.append(part)
+    return tokens
+
+
 def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[int]):
-    terms = [t.strip() for t in q.split() if t.strip()]
-    if not terms:
+    tokens = expand_query_tokens(q)
+    if not tokens:
         return [], [], []
 
     jar_hits, class_hits, method_hits = [], [], []
+    tokens_low = [t.lower() for t in tokens]
 
+    # 1. JAR search: every token matches JAR path
     if mode in ("auto", "jar"):
-        where = " AND ".join(["path LIKE ?"] * len(terms))
-        params = [f"%{t}%" for t in terms]
+        where = " AND ".join(["path LIKE ?"] * len(tokens))
+        params = [f"%{t}%" for t in tokens]
         rows = conn.execute(f"SELECT id, short_path FROM jars WHERE {where}", params).fetchall()
         rows.sort(key=lambda r: (0 if r[0] in pom_jar_ids else 1, r[1]))
         jar_hits = rows
 
+    # 2. Class search: every token matches class FQCN or JAR path
     if mode in ("auto", "class"):
-        where = " AND ".join(["(c.fqcn LIKE ? OR j.short_path LIKE ?)"] * len(terms))
+        where = " AND ".join(["(c.fqcn LIKE ? OR j.short_path LIKE ?)"] * len(tokens))
         params = []
-        for t in terms:
+        for t in tokens:
             params.extend([f"%{t}%", f"%{t}%"])
         rows = conn.execute(
             f"""
@@ -513,47 +555,53 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
             """,
             params,
         ).fetchall()
-        first_low = terms[0].lower()
         rows.sort(
             key=lambda r: (
                 0 if r[0] in pom_jar_ids else 1,
-                0 if r[3].lower() == first_low else 1,
+                0 if r[3].lower() in tokens_low else 1,
                 len(r[2]),
             )
         )
         class_hits = rows
 
+    # 3. Method / member search (order-independent!):
+    # Every token must match (member_name OR fqcn OR short_path),
+    # AND at least one token must match member_name directly.
     if mode in ("auto", "method"):
-        meth_term = terms[0]
-        extra = terms[1:]
-        if "." in meth_term:
-            cls_hint, meth_term = meth_term.rsplit(".", 1)
-            extra.append(cls_hint)
+        all_clauses = []
+        params = []
+        for t in tokens:
+            all_clauses.append("(m.member_name LIKE ? OR m.fqcn LIKE ? OR j.short_path LIKE ?)")
+            params.extend([f"%{t}%", f"%{t}%", f"%{t}%"])
 
-        clauses = ["m.member_name LIKE ?"]
-        params = [f"%{meth_term}%"]
-        for t in extra:
-            clauses.append("(m.fqcn LIKE ? OR j.short_path LIKE ?)")
-            params.extend([f"%{t}%", f"%{t}%"])
+        any_member_clause = "(" + " OR ".join(["m.member_name LIKE ?"] * len(tokens)) + ")"
+        params.extend([f"%{t}%" for t in tokens])
 
         rows = conn.execute(
             f"""
             SELECT m.jar_id, j.short_path, m.fqcn, m.member_name, m.href
             FROM members m
             JOIN jars j ON m.jar_id = j.id
-            WHERE {' AND '.join(clauses)}
+            WHERE {' AND '.join(all_clauses)} AND {any_member_clause}
             LIMIT 500
             """,
             params,
         ).fetchall()
-        m_low = meth_term.lower()
-        rows.sort(
-            key=lambda r: (
+
+        def method_rank(r):
+            mname_low = r[3].lower()
+            base_mname = mname_low.split("(", 1)[0]
+            exact_member = any(base_mname == tl or mname_low == tl for tl in tokens_low)
+            class_simple = r[2].rsplit(".", 1)[-1].lower()
+            exact_class = any(class_simple == tl for tl in tokens_low)
+            return (
                 0 if r[0] in pom_jar_ids else 1,
-                0 if r[3].lower().startswith(f"{m_low}(") or r[3].lower() == m_low else 1,
+                0 if (exact_member and exact_class) else (1 if exact_member else 2),
+                len(r[3]),
                 r[2],
             )
-        )
+
+        rows.sort(key=method_rank)
         method_hits = rows
 
     return jar_hits, class_hits, method_hits
@@ -574,14 +622,6 @@ def render_page(
         return '<span class="pom-badge">project dep</span> ' if jid in pom_jar_ids else ""
 
     sections = []
-    if class_hits:
-        items = [
-            f'<li>{badge(jid)}<a href="/jar/{jid}/{inner}" target="_blank"><strong>{html.escape(fqcn)}</strong></a> '
-            f'<small>({html.escape(short)})</small></li>'
-            for jid, short, fqcn, _, inner in class_hits[:200]
-        ]
-        sections.append(f"<h3>Class Matches ({len(class_hits)})</h3><ol>{''.join(items)}</ol>")
-
     if method_hits:
         items = [
             f'<li>{badge(jid)}<a href="/jar/{jid}/{href}" target="_blank"><strong>{html.escape(mname)}</strong></a> '
@@ -589,6 +629,14 @@ def render_page(
             for jid, short, fqcn, mname, href in method_hits[:200]
         ]
         sections.append(f"<h3>Method / Member Matches ({len(method_hits)})</h3><ol>{''.join(items)}</ol>")
+
+    if class_hits:
+        items = [
+            f'<li>{badge(jid)}<a href="/jar/{jid}/{inner}" target="_blank"><strong>{html.escape(fqcn)}</strong></a> '
+            f'<small>({html.escape(short)})</small></li>'
+            for jid, short, fqcn, _, inner in class_hits[:200]
+        ]
+        sections.append(f"<h3>Class Matches ({len(class_hits)})</h3><ol>{''.join(items)}</ol>")
 
     if jar_hits:
         items = [
@@ -646,7 +694,7 @@ def render_page(
 <body>
   <h2>Local Javadoc Search</h2>
   <form method="GET" action="/">
-    <input type="text" name="q" value="{html.escape(q)}" placeholder="Class, package, method (e.g. DataFrameReader.parquet), or JAR...">
+    <input type="text" name="q" value="{html.escape(q)}" placeholder="Class, method (e.g. JavaStreamingContext awaitTermination), or JAR...">
     <select name="mode">
       <option value="auto" {"selected" if mode == "auto" else ""}>Auto (Class + Method + JAR)</option>
       <option value="class" {"selected" if mode == "class" else ""}>Class Only</option>
@@ -668,7 +716,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def pick_direct_url(
     base_url: str,
-    terms: list[str],
+    q: str,
     mode: str,
     jar_hits: list,
     class_hits: list,
@@ -676,13 +724,15 @@ def pick_direct_url(
     pom_jar_ids: set[int],
 ) -> str | None:
     """Return a direct class or #member URL when the match is unambiguous."""
-    first_term = terms[0]
-    first_low = first_term.lower()
+    tokens = expand_query_tokens(q)
+    if not tokens:
+        return None
+    tokens_low = [t.lower() for t in tokens]
 
     def resolve_class_target() -> str | None:
         if not class_hits:
             return None
-        exact = [h for h in class_hits if len(terms) == 1 and h[3].lower() == first_low]
+        exact = [h for h in class_hits if len(tokens) == 1 and h[3].lower() == tokens_low[0]]
         pom_exact = [h for h in exact if h[0] in pom_jar_ids]
         pom_all = [h for h in class_hits if h[0] in pom_jar_ids]
 
@@ -700,10 +750,9 @@ def pick_direct_url(
     def resolve_method_target() -> str | None:
         if not method_hits:
             return None
-        meth_low = first_low.rsplit(".", 1)[-1]
         exact_m = [
             h for h in method_hits
-            if h[3].lower() == meth_low or h[3].lower().startswith(f"{meth_low}(")
+            if h[3].lower().split("(", 1)[0] in tokens_low or h[3].lower() in tokens_low
         ]
         pom_exact_m = [h for h in exact_m if h[0] in pom_jar_ids]
         pom_all_m = [h for h in method_hits if h[0] in pom_jar_ids]
@@ -731,11 +780,15 @@ def pick_direct_url(
         return None
 
     # Auto mode:
-    # 1. If dot-qualified like ClassName.methodName, prefer direct method jump first
-    if "." in first_term:
-        return resolve_method_target() or resolve_class_target()
+    # If method_hits exist and either:
+    #   - no class matched, OR
+    #   - multiple tokens were given (e.g. "JavaStreamingContext awaitTermination")
+    # prefer jumping directly to the matched method anchor if unambiguous.
+    if method_hits and (not class_hits or len(tokens) >= 2):
+        direct_m = resolve_method_target()
+        if direct_m:
+            return direct_m
 
-    # 2. Otherwise prefer unambiguous class match; if no class matched, try unambiguous method match
     if class_hits:
         return resolve_class_target()
     return resolve_method_target()
@@ -832,7 +885,7 @@ def main():
         jar_hits, class_hits, method_hits = run_queries(conn, raw_query, args.mode, pom_jar_ids)
 
     direct_url = pick_direct_url(
-        base_url, args.terms, args.mode, jar_hits, class_hits, method_hits, pom_jar_ids
+        base_url, raw_query, args.mode, jar_hits, class_hits, method_hits, pom_jar_ids
     )
     target_url = direct_url or f"{base_url}/?q={urllib.parse.quote(raw_query)}&mode={urllib.parse.quote(args.mode)}"
 
