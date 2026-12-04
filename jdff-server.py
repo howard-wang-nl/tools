@@ -98,7 +98,6 @@ def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
 # 2. Multi-Module Maven Resolution (`mvn dependency:list` + POM Chain Fallback)
 # ---------------------------------------------------------------------------
 def collect_pom_chain(module_pom: str, root_pom: str) -> list[str]:
-    """Return ordered list of pom.xml files from module_pom up to root_pom."""
     if not module_pom or not os.path.isfile(module_pom):
         return []
     abs_mod = os.path.abspath(module_pom)
@@ -150,11 +149,6 @@ def parse_mvn_output(stdout: str) -> list[tuple[str, str, str]]:
 
 
 def resolve_via_mvn(module_pom: str, root_pom: str) -> tuple[list[tuple[str, str, str]], str]:
-    """
-    Resolve dependencies using `mvn dependency:list`.
-    In a multi-module project (root_pom != module_pom), run from root_pom with
-    `-pl <relative_module_dir>` so reactor properties, BOMs, and sibling modules resolve cleanly.
-    """
     mvn_bin = shutil.which("mvn")
     if not mvn_bin:
         return [], ""
@@ -186,7 +180,6 @@ def resolve_via_mvn(module_pom: str, root_pom: str) -> tuple[list[tuple[str, str
         ]
         label = "mvn dependency:list"
 
-    # Attempt 1: Offline mode (-o) for fast resolution
     try:
         proc = subprocess.run(
             base_cmd[:3] + ["-o"] + base_cmd[3:],
@@ -202,7 +195,6 @@ def resolve_via_mvn(module_pom: str, root_pom: str) -> tuple[list[tuple[str, str
     except Exception:
         pass
 
-    # Attempt 2: Online mode (in case parent POM or plugin metadata wasn't cached offline)
     try:
         proc = subprocess.run(
             base_cmd,
@@ -218,7 +210,6 @@ def resolve_via_mvn(module_pom: str, root_pom: str) -> tuple[list[tuple[str, str
     except Exception:
         pass
 
-    # Attempt 3: Direct module POM fallback (if parent wasn't an aggregator listing this module)
     if is_multimodule:
         try:
             direct_cmd = [
@@ -246,12 +237,10 @@ def resolve_via_mvn(module_pom: str, root_pom: str) -> tuple[list[tuple[str, str
 
 
 def parse_pom_chain_fallback(pom_chain: list[str]) -> list[tuple[str, str, str]]:
-    """Static XML fallback merging properties and dependencyManagement from root down to module."""
     props: dict[str, str] = {}
     managed_versions: dict[tuple[str, str], str] = {}
     raw_deps: list[tuple[str, str, str]] = []
 
-    # Process from root POM down to leaf submodule so child overrides parent
     for pom_file in reversed(pom_chain):
         try:
             root = ET.parse(pom_file).getroot()
@@ -493,7 +482,7 @@ def sync_cache(conn: sqlite3.Connection) -> dict[int, str]:
 
 
 # ---------------------------------------------------------------------------
-# 4. Query Execution & HTML UI
+# 4. Query Execution & HTML UI (`auto` searches classes, methods, and JARs)
 # ---------------------------------------------------------------------------
 def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[int]):
     terms = [t.strip() for t in q.split() if t.strip()]
@@ -534,7 +523,7 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
         )
         class_hits = rows
 
-    if mode == "method":
+    if mode in ("auto", "method"):
         meth_term = terms[0]
         extra = terms[1:]
         if "." in meth_term:
@@ -585,14 +574,6 @@ def render_page(
         return '<span class="pom-badge">project dep</span> ' if jid in pom_jar_ids else ""
 
     sections = []
-    if method_hits:
-        items = [
-            f'<li>{badge(jid)}<a href="/jar/{jid}/{href}" target="_blank"><strong>{html.escape(mname)}</strong></a> '
-            f'in <code>{html.escape(fqcn)}</code> <small>({html.escape(short)})</small></li>'
-            for jid, short, fqcn, mname, href in method_hits[:200]
-        ]
-        sections.append(f"<h3>Method / Member Matches ({len(method_hits)})</h3><ol>{''.join(items)}</ol>")
-
     if class_hits:
         items = [
             f'<li>{badge(jid)}<a href="/jar/{jid}/{inner}" target="_blank"><strong>{html.escape(fqcn)}</strong></a> '
@@ -600,6 +581,14 @@ def render_page(
             for jid, short, fqcn, _, inner in class_hits[:200]
         ]
         sections.append(f"<h3>Class Matches ({len(class_hits)})</h3><ol>{''.join(items)}</ol>")
+
+    if method_hits:
+        items = [
+            f'<li>{badge(jid)}<a href="/jar/{jid}/{href}" target="_blank"><strong>{html.escape(mname)}</strong></a> '
+            f'in <code>{html.escape(fqcn)}</code> <small>({html.escape(short)})</small></li>'
+            for jid, short, fqcn, mname, href in method_hits[:200]
+        ]
+        sections.append(f"<h3>Method / Member Matches ({len(method_hits)})</h3><ol>{''.join(items)}</ol>")
 
     if jar_hits:
         items = [
@@ -659,9 +648,9 @@ def render_page(
   <form method="GET" action="/">
     <input type="text" name="q" value="{html.escape(q)}" placeholder="Class, package, method (e.g. DataFrameReader.parquet), or JAR...">
     <select name="mode">
-      <option value="auto" {"selected" if mode == "auto" else ""}>Auto (Class + JAR)</option>
+      <option value="auto" {"selected" if mode == "auto" else ""}>Auto (Class + Method + JAR)</option>
       <option value="class" {"selected" if mode == "class" else ""}>Class Only</option>
-      <option value="method" {"selected" if mode == "method" else ""}>Method / Member</option>
+      <option value="method" {"selected" if mode == "method" else ""}>Method / Member Only</option>
       <option value="jar" {"selected" if mode == "jar" else ""}>JAR Only</option>
     </select>
     <button type="submit">Search</button>
@@ -675,6 +664,81 @@ def render_page(
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+
+def pick_direct_url(
+    base_url: str,
+    terms: list[str],
+    mode: str,
+    jar_hits: list,
+    class_hits: list,
+    method_hits: list,
+    pom_jar_ids: set[int],
+) -> str | None:
+    """Return a direct class or #member URL when the match is unambiguous."""
+    first_term = terms[0]
+    first_low = first_term.lower()
+
+    def resolve_class_target() -> str | None:
+        if not class_hits:
+            return None
+        exact = [h for h in class_hits if len(terms) == 1 and h[3].lower() == first_low]
+        pom_exact = [h for h in exact if h[0] in pom_jar_ids]
+        pom_all = [h for h in class_hits if h[0] in pom_jar_ids]
+
+        chosen = None
+        if len(pom_exact) == 1:
+            chosen = pom_exact[0]
+        elif len(exact) == 1:
+            chosen = exact[0]
+        elif len(pom_all) == 1:
+            chosen = pom_all[0]
+        elif len(class_hits) == 1:
+            chosen = class_hits[0]
+        return f"{base_url}/jar/{chosen[0]}/{chosen[4]}" if chosen else None
+
+    def resolve_method_target() -> str | None:
+        if not method_hits:
+            return None
+        meth_low = first_low.rsplit(".", 1)[-1]
+        exact_m = [
+            h for h in method_hits
+            if h[3].lower() == meth_low or h[3].lower().startswith(f"{meth_low}(")
+        ]
+        pom_exact_m = [h for h in exact_m if h[0] in pom_jar_ids]
+        pom_all_m = [h for h in method_hits if h[0] in pom_jar_ids]
+
+        chosen = None
+        if len(pom_exact_m) == 1:
+            chosen = pom_exact_m[0]
+        elif len(exact_m) == 1:
+            chosen = exact_m[0]
+        elif len(pom_all_m) == 1:
+            chosen = pom_all_m[0]
+        elif len(method_hits) == 1:
+            chosen = method_hits[0]
+        return f"{base_url}/jar/{chosen[0]}/{chosen[4]}" if chosen else None
+
+    if mode == "class":
+        return resolve_class_target()
+    if mode == "method":
+        return resolve_method_target()
+    if mode == "jar":
+        if jar_hits:
+            pom_j = [h for h in jar_hits if h[0] in pom_jar_ids]
+            chosen = pom_j[0] if len(pom_j) == 1 else (jar_hits[0] if len(jar_hits) == 1 else None)
+            return f"{base_url}/jar/{chosen[0]}/index.html" if chosen else None
+        return None
+
+    # Auto mode:
+    # 1. If dot-qualified like ClassName.methodName, prefer direct method jump first
+    if "." in first_term:
+        return resolve_method_target() or resolve_class_target()
+
+    # 2. Otherwise prefer unambiguous class match; if no class matched, try unambiguous method match
+    if class_hits:
+        return resolve_class_target()
+    return resolve_method_target()
 
 
 def main():
@@ -763,41 +827,14 @@ def main():
     server = ThreadedHTTPServer(("127.0.0.1", args.port), Handler)
     actual_port = server.server_address[1]
     base_url = f"http://127.0.0.1:{actual_port}"
-    target_url = f"{base_url}/?q={urllib.parse.quote(raw_query)}&mode={urllib.parse.quote(args.mode)}"
 
     with db_lock:
         jar_hits, class_hits, method_hits = run_queries(conn, raw_query, args.mode, pom_jar_ids)
 
-    if args.mode in ("auto", "class") and class_hits:
-        first_term = args.terms[0].lower()
-        exact = [h for h in class_hits if len(args.terms) == 1 and h[3].lower() == first_term]
-        pom_exact = [h for h in exact if h[0] in pom_jar_ids]
-        pom_all = [h for h in class_hits if h[0] in pom_jar_ids]
-
-        chosen = None
-        if len(pom_exact) == 1:
-            chosen = pom_exact[0]
-        elif len(exact) == 1:
-            chosen = exact[0]
-        elif len(pom_all) == 1:
-            chosen = pom_all[0]
-        elif len(class_hits) == 1:
-            chosen = class_hits[0]
-
-        if chosen:
-            target_url = f"{base_url}/jar/{chosen[0]}/{chosen[4]}"
-
-    elif args.mode == "method" and method_hits:
-        pom_m = [h for h in method_hits if h[0] in pom_jar_ids]
-        chosen = pom_m[0] if len(pom_m) == 1 else (method_hits[0] if len(method_hits) == 1 else None)
-        if chosen:
-            target_url = f"{base_url}/jar/{chosen[0]}/{chosen[4]}"
-
-    elif args.mode == "jar" and jar_hits:
-        pom_j = [h for h in jar_hits if h[0] in pom_jar_ids]
-        chosen = pom_j[0] if len(pom_j) == 1 else (jar_hits[0] if len(jar_hits) == 1 else None)
-        if chosen:
-            target_url = f"{base_url}/jar/{chosen[0]}/index.html"
+    direct_url = pick_direct_url(
+        base_url, args.terms, args.mode, jar_hits, class_hits, method_hits, pom_jar_ids
+    )
+    target_url = direct_url or f"{base_url}/?q={urllib.parse.quote(raw_query)}&mode={urllib.parse.quote(args.mode)}"
 
     print(f"Serving {len(jar_map)} cached JAR(s) -> {target_url}")
 

@@ -234,4 +234,20 @@ Replace `/usr/local/bin/jdff-server.py` with the following:
 2. **Reactor-Aware Maven Invocation:** Runs `mvn -B -q -o -f /path/to/my-repo/pom.xml -pl spark-jobs org.apache.maven.plugins:maven-dependency-plugin:list` so reactor properties, parent BOM imports, and sibling module dependencies resolve identically to a full reactor build—scoped strictly to `spark-jobs`.
 3. **Ancestor Chain Cache Invalidation:** `compute_chain_fingerprint()` hashes the `(path, mtime, size)` of every `pom.xml` from the submodule up to the root POM; touching either the root POM or the submodule POM automatically refreshes the SQLite snapshot on the next run.
 
----
+## Change: Auto search mode should search in class name and methods/members
+
+
+To make `auto` search mode search **classes, methods/members, and JARs** simultaneously (and jump straight to the matching class or `#member` anchor when unambiguous), update `run_queries`, `render_page`, and the direct-jump selection in `/usr/local/bin/jdff-server.py`.
+
+### Updated `/usr/local/bin/jdff-server.py`
+
+Replace `/usr/local/bin/jdff-server.py` with the following (your `/usr/local/bin/jdff` Bash script needs no changes):
+
+### What Changed in `auto` Mode
+
+* **Unified Query Execution:** `run_queries()` runs class, method/member, and JAR lookups whenever `mode == "auto"`.
+* **Smart Direct-Jump (`pick_direct_url`):**
+* `jdff DataFrameReader.parquet` detects the dot-qualified `Class.method` syntax in `auto` mode and jumps straight to `DataFrameReader.html#parquet(...)` (no `-m` flag required).
+* `jdff Dataset` jumps straight to `Dataset.html` when unambiguously matched.
+* `jdff fitTransform` finds no class named `fitTransform`, falls through to method matches, and jumps directly to the `#fitTransform` anchor if unique (or displays both **Class Matches** and **Method / Member Matches** on the results page when multiple matches exist).
+
