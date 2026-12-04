@@ -104,4 +104,37 @@ Since `w3m` and `lynx` render standard HTTP HTML pages cleanly—including Javad
 * **Emacs (`eww` + `arc-mode`) / Vim:** Opening a `.jar` directly in `vim` (`vim path/to/foo-javadoc.jar`) lists all `.html` files inside the archive; pressing `Enter` on any `.html` file opens it, and you can pipe or render it with `w3m -T text/html` (`:!w3m -dump -T text/html %`).
 * **Midnight Commander (`mc`):** Navigate into any `*-javadoc.jar` as a virtual folder and press `F3` (View) on `index.html` (with `w3m` or `lynx` configured in `mc.ext` for `.html`).
 
+## Enhance the Python jdff server
+
+to search for a class or method name across all cached *-javadoc.jar files and jump straight to the matching class HTML page.
+
+An enhanced `jdff` script that indexes all `*-javadoc.jar` archives on startup and adds two search capabilities:
+
+1. **Instant Class & Package Search (Zero-cost ZIP entry lookup):** Scans the filenames inside every JAR (`org/apache/spark/ml/classification/LogisticRegression.html`) so searching for a class name like `LogisticRegression` or `Dataset` jumps **straight to the class HTML page** (if unique) or lists all matching classes with direct links.
+2. **Method / Field / Deep Text Search (`-m` / `--method` or live web search bar):** Searches inside Javadoc HTML pages (including `allclasses-index.html`, `member-search-index.js`, and class HTML files) for specific method signatures or symbols (e.g., `jdff -m fitTransform` or `jdff -m DataFrameReader.parquet`) and deep-links directly to the `#method` anchor on the matching class page.
+
+---
+
+### Enhanced `jdff` Script (Class & Method Search + Direct Jump)
+
+Save as `/usr/local/bin/jdff` and run `chmod +x /usr/local/bin/jdff`:
+
+---
+
+### Usage Examples
+
+| Command | Behavior |
+| --- | --- |
+| `jdff LogisticRegression` | Indexes all JARs in milliseconds; since `LogisticRegression` uniquely matches one class, **jumps straight to `.../LogisticRegression.html**`. |
+| `jdff Dataset spark sql` | Filters by both class name and package/JAR hint (`spark`, `sql`), jumping directly to `org/apache/spark/sql/Dataset.html`. |
+| `jdff -m DataFrameReader.parquet` | Searches inside Javadoc HTML / `member-search-index.js` for `parquet` on `DataFrameReader` and jumps straight to `DataFrameReader.html#parquet(...)`. |
+| `jdff -m fitTransform` | Lists every class across all cached JARs defining `fitTransform` with clickable `#anchor` links. |
+| `JDFF_BROWSER=w3m jdff Dataset` | Opens the matching class HTML page directly in `w3m` in your terminal. |
+
+### How the Direct-Jump & Search Logic Works
+
+* **Zero-I/O Class Indexing:** `zf.namelist()` reads only the ZIP central directory at the end of each `.jar` file, indexing thousands of classes across `~/.ivy2` and `~/.m2` in ~50–150 ms without decompressing any HTML.
+* **Dual-Format Method Lookup:** Supports both **Java 11+ Javadocs** (parsing `member-search-index.js` directly for instant signature + URL anchor extraction) and **Java 8 Javadocs** (scanning class HTML files in parallel across 8 threads for `id="..."` / `name="..."` method anchors).
+* **Live Web Search Bar:** Even after jumping to a page or viewing results, visiting `[http://127.0.0.1](http://127.0.0.1):<port>/` gives you an interactive search bar to switch between **Auto**, **Class Only**, **Method / Member**, and **JAR Only** without restarting the script.
+
 

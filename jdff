@@ -1,20 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+MODE="auto"
+if [ "${1:-}" = "-m" ] || [ "${1:-}" = "--method" ]; then
+  MODE="method"
+  shift
+elif [ "${1:-}" = "-c" ] || [ "${1:-}" = "--class" ]; then
+  MODE="class"
+  shift
+elif [ "${1:-}" = "-j" ] || [ "${1:-}" = "--jar" ]; then
+  MODE="jar"
+  shift
+fi
+
 if [ $# -eq 0 ]; then
   cat <<EOF
-Search full path of Javadoc JARs in ~/.ivy2/{cache,local} and ~/.m2/repository,
-and serve them via a lightweight local HTTP server for Chrome or Firefox.
+Search cached Javadoc JARs (~/.ivy2/{cache,local}, ~/.m2/repository) by JAR name,
+Java/Scala class name, or method name, and jump straight to the matching HTML page.
 
-Usage: $(basename "$0") <case-insensitive substring> ...
-Optional env vars:
-  JDFF_BROWSER="Google Chrome"   # or "Firefox", "firefox", "google-chrome"
+Usage:
+  $(basename "$0") <term1> [term2 ...]          # Auto: matches JARs & classes; jumps if 1 class matches
+  $(basename "$0") -c <ClassName> [jarFilter]   # Search class names across all Javadoc JARs
+  $(basename "$0") -m <methodName> [classHint]  # Search methods/symbols & jump to #anchor
+  $(basename "$0") -j <jarSubstr> ...           # Search JAR filenames only
+
+Env vars:
+  JDFF_BROWSER="Google Chrome"   # or "Firefox", "w3m", "lynx"
   JDFF_PORT=0                    # 0 = auto-pick free port
 EOF
   exit 1
 fi
 
-# Only search directories that actually exist
 SEARCH_DIRS=()
 for d in "$HOME/.ivy2/cache" "$HOME/.ivy2/local" "$HOME/.m2/repository"; do
   [ -d "$d" ] && SEARCH_DIRS+=("$d")
@@ -25,7 +41,6 @@ if [ ${#SEARCH_DIRS[@]} -eq 0 ]; then
   exit 1
 fi
 
-# Collect all *-javadoc.jar files
 JARS=()
 while IFS= read -r -d '' file; do
   JARS+=("$file")
@@ -36,36 +51,16 @@ if [ ${#JARS[@]} -eq 0 ]; then
   exit 1
 fi
 
-# Filter case-insensitively across all arguments
-MATCHED=("${JARS[@]}")
-NOT_FOUND=0
-
-for PAT in "$@"; do
-  NEXT_MATCHED=()
-  PAT_LOWER=$(printf '%s' "$PAT" | tr '[:upper:]' '[:lower:]')
-  for jar in "${MATCHED[@]}"; do
-    JAR_LOWER=$(printf '%s' "$jar" | tr '[:upper:]' '[:lower:]')
-    if [[ "$JAR_LOWER" == *"$PAT_LOWER"* ]]; then
-      NEXT_MATCHED+=("$jar")
-    fi
-  done
-
-  if [ ${#NEXT_MATCHED[@]} -eq 0 ]; then
-    NOT_FOUND=1
-  else
-    MATCHED=("${NEXT_MATCHED[@]}")
-  fi
-done
-
-# Kill any previous background jdff server on the same port if fixed, or let old idle ones exit
 PORT="${JDFF_PORT:-0}"
-QUERY_DESC="$*"
 
-exec python3 - "$PORT" "$NOT_FOUND" "$QUERY_DESC" "${MATCHED[@]}" <<'PY'
+exec python3 - "$PORT" "$MODE" "$*" "${JARS[@]}" <<'PY'
+import concurrent.futures
 import html
 import http.server
+import json
 import mimetypes
 import os
+import re
 import socketserver
 import subprocess
 import sys
@@ -75,12 +70,20 @@ import urllib.parse
 import zipfile
 
 port = int(sys.argv[1])
-not_found = sys.argv[2] == "1"
-query_desc = sys.argv[3]
+mode = sys.argv[2]
+raw_query = sys.argv[3].strip()
 jar_paths = sorted(sys.argv[4:])
 
-# Map integer index -> jar path
 JAR_MAP = {str(i): path for i, path in enumerate(jar_paths)}
+
+IGNORED_HTML = {
+    "index.html", "overview-summary.html", "overview-tree.html",
+    "package-summary.html", "package-tree.html", "package-frame.html",
+    "package-use.html", "allclasses-frame.html", "allclasses-noframe.html",
+    "allclasses-index.html", "allpackages-index.html", "constant-values.html",
+    "deprecated-list.html", "help-doc.html", "index-all.html",
+    "serialized-form.html", "overview-frame.html"
+}
 
 def shorten_path(p):
     for prefix in ("/.ivy2/cache/", "/.ivy2/local/", "/.m2/repository/"):
@@ -88,6 +91,199 @@ def shorten_path(p):
         if idx != -1:
             return p[idx + len(prefix):]
     return p
+
+# 1. Fast startup index of all classes inside every JAR (reads ZIP central directory only)
+CLASS_INDEX = []  # list of (jar_id, jar_short, fqcn, simple_name, inner_path)
+
+def index_jar_entries(item):
+    jar_id, jar_path = item
+    short = shorten_path(jar_path)
+    entries = []
+    try:
+        with zipfile.ZipFile(jar_path, "r") as zf:
+            for name in zf.namelist():
+                if not name.endswith(".html"):
+                    continue
+                base = name.rsplit("/", 1)[-1]
+                if base in IGNORED_HTML or base.startswith("index-") or "/class-use/" in name:
+                    continue
+                fqcn = name[:-5].replace("/", ".")
+                simple = base[:-5]
+                entries.append((jar_id, short, fqcn, simple, name))
+    except Exception:
+        pass
+    return entries
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    for batch in pool.map(index_jar_entries, JAR_MAP.items()):
+        CLASS_INDEX.extend(batch)
+
+def search_jars(terms):
+    terms_l = [t.lower() for t in terms]
+    res = []
+    for jar_id, path in JAR_MAP.items():
+        pl = path.lower()
+        if all(t in pl for t in terms_l):
+            res.append((jar_id, shorten_path(path)))
+    return res
+
+def search_classes(terms):
+    terms_l = [t.lower() for t in terms]
+    exact_simple = []
+    partial = []
+    for item in CLASS_INDEX:
+        jar_id, short, fqcn, simple, inner = item
+        haystack = f"{fqcn} {short}".lower()
+        if all(t in haystack for t in terms_l):
+            if len(terms_l) == 1 and simple.lower() == terms_l[0]:
+                exact_simple.append(item)
+            else:
+                partial.append(item)
+    return exact_simple + partial
+
+def search_methods_in_jar(args):
+    jar_id, jar_path, method_term, filter_terms = args
+    short = shorten_path(jar_path)
+    m_low = method_term.lower()
+    hits = []
+    try:
+        with zipfile.ZipFile(jar_path, "r") as zf:
+            names = zf.namelist()
+            # Fast path 1: Modern Javadoc (Java 11+) member-search-index.js / .zip
+            if "member-search-index.js" in names:
+                raw = zf.read("member-search-index.js").decode("utf-8", errors="ignore")
+                json_part = raw[raw.find("["):raw.rfind("]") + 1]
+                for entry in json.loads(json_part):
+                    label = entry.get("l", "")
+                    cls = entry.get("c", "")
+                    pkg = entry.get("p", "")
+                    url_anchor = entry.get("u", label)
+                    full_sig = f"{pkg}.{cls}#{label}"
+                    if m_low in label.lower() and all(ft in full_sig.lower() or ft in short.lower() for ft in filter_terms):
+                        inner = f"{pkg.replace('.', '/')}/{cls}.html"
+                        if inner in names:
+                            hits.append((jar_id, short, f"{pkg}.{cls}", label, f"{inner}#{urllib.parse.quote(url_anchor)}"))
+                return hits
+
+            # Fast path 2: Scan candidate class HTML files for id="method..." or name="method..."
+            anchor_re = re.compile(
+                rf'(?:id|name)=["\']([^"\']*{re.escape(method_term)}[^"\']*)["\']',
+                re.IGNORECASE
+            )
+            for name in names:
+                if not name.endswith(".html"):
+                    continue
+                base = name.rsplit("/", 1)[-1]
+                if base in IGNORED_HTML or "/class-use/" in name:
+                    continue
+                fqcn = name[:-5].replace("/", ".")
+                if filter_terms and not all(ft in fqcn.lower() or ft in short.lower() for ft in filter_terms):
+                    continue
+                content = zf.read(name).decode("utf-8", errors="ignore")
+                if m_low not in content.lower():
+                    continue
+                seen_anchors = set()
+                for match in anchor_re.finditer(content):
+                    anchor = match.group(1)
+                    if anchor not in seen_anchors and not anchor.startswith("navbar"):
+                        seen_anchors.add(anchor)
+                        hits.append((jar_id, short, fqcn, anchor, f"{name}#{urllib.parse.quote(anchor)}"))
+                        if len(seen_anchors) >= 5:
+                            break
+    except Exception:
+        pass
+    return hits
+
+def search_methods(terms):
+    method_term = terms[0]
+    # Support Class.method syntax (e.g., DataFrameReader.parquet)
+    extra_filters = [t.lower() for t in terms[1:]]
+    if "." in method_term:
+        cls_part, meth_part = method_term.rsplit(".", 1)
+        method_term = meth_part
+        extra_filters.append(cls_part.lower())
+
+    tasks = [(jid, jpath, method_term, extra_filters) for jid, jpath in JAR_MAP.items()]
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        for batch in pool.map(search_methods_in_jar, tasks):
+            results.extend(batch)
+    return results
+
+def render_results_page(q, search_mode):
+    terms = q.split()
+    jar_hits = search_jars(terms) if search_mode in ("auto", "jar") else []
+    class_hits = search_classes(terms) if search_mode in ("auto", "class") else []
+    method_hits = search_methods(terms) if search_mode == "method" else []
+
+    sections = []
+
+    if method_hits:
+        rows = [
+            f'<li><a href="/jar/{jid}/{href}" target="_blank"><strong>{html.escape(sig)}</strong></a> '
+            f'in <code>{html.escape(fqcn)}</code> <small>({html.escape(short)})</small></li>'
+            for jid, short, fqcn, sig, href in method_hits[:200]
+        ]
+        sections.append(f"<h3>Method / Symbol Matches ({len(method_hits)})</h3><ol>{''.join(rows)}</ol>")
+
+    if class_hits:
+        rows = [
+            f'<li><a href="/jar/{jid}/{inner}" target="_blank"><strong>{html.escape(fqcn)}</strong></a> '
+            f'<small>({html.escape(short)})</small></li>'
+            for jid, short, fqcn, simple, inner in class_hits[:200]
+        ]
+        sections.append(f"<h3>Class Matches ({len(class_hits)})</h3><ol>{''.join(rows)}</ol>")
+
+    if jar_hits:
+        rows = [
+            f'<li><a href="/jar/{jid}/index.html" target="_blank">{html.escape(short)}</a></li>'
+            for jid, short in jar_hits
+        ]
+        sections.append(f"<h3>Javadoc JAR Matches ({len(jar_hits)})</h3><ol>{''.join(rows)}</ol>")
+
+    if not sections:
+        all_rows = [
+            f'<li><a href="/jar/{jid}/index.html" target="_blank">{html.escape(shorten_path(p))}</a></li>'
+            for jid, p in JAR_MAP.items()
+        ]
+        sections.append(
+            f'<p style="color:#c0392b;">No matches for <code>{html.escape(q)}</code> (mode: {html.escape(search_mode)}). '
+            f'Showing all {len(JAR_MAP)} cached Javadoc JARs:</p><ol>{"".join(all_rows)}</ol>'
+        )
+
+    return f"""<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Javadoc Search - {html.escape(q)}</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 2rem; line-height: 1.55; max-width: 1100px; }}
+    form {{ display: flex; gap: 8px; margin-bottom: 1.5rem; }}
+    input[type=text] {{ flex: 1; padding: 8px 12px; font-size: 15px; border: 1px solid #ccc; border-radius: 6px; }}
+    select, button {{ padding: 8px 14px; font-size: 14px; border-radius: 6px; border: 1px solid #ccc; cursor: pointer; }}
+    button {{ background: #0366d6; color: #fff; border-color: #0366d6; }}
+    code {{ background: #f4f4f4; padding: 2px 5px; border-radius: 4px; }}
+    small {{ color: #666; }}
+    li {{ margin: 5px 0; }}
+    a {{ text-decoration: none; color: #0366d6; }}
+    a:hover {{ text-decoration: underline; }}
+  </style>
+</head>
+<body>
+  <h2>Local Javadoc Search</h2>
+  <form method="GET" action="/">
+    <input type="text" name="q" value="{html.escape(q)}" placeholder="Class name, package, method (e.g. DataFrameReader.parquet), or JAR...">
+    <select name="mode">
+      <option value="auto" {"selected" if search_mode == "auto" else ""}>Auto (Class + JAR)</option>
+      <option value="class" {"selected" if search_mode == "class" else ""}>Class Only</option>
+      <option value="method" {"selected" if search_mode == "method" else ""}>Method / Member</option>
+      <option value="jar" {"selected" if search_mode == "jar" else ""}>JAR Only</option>
+    </select>
+    <button type="submit">Search</button>
+  </form>
+  {''.join(sections)}
+</body>
+</html>"""
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
@@ -97,59 +293,25 @@ class JavadocHandler(http.server.BaseHTTPRequestHandler):
     last_activity = time.time()
 
     def log_message(self, format, *args):
-        pass  # Keep terminal clean
+        pass
 
     def do_GET(self):
         JavadocHandler.last_activity = time.time()
         parsed = urllib.parse.urlparse(self.path)
         path = urllib.parse.unquote(parsed.path)
+        params = urllib.parse.parse_qs(parsed.query)
 
-        # Root index page listing matching Javadoc JARs
         if path == "/" or path == "":
+            q = params.get("q", [raw_query])[0].strip()
+            m = params.get("mode", [mode])[0].strip()
+            page = render_results_page(q, m).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
             self.end_headers()
-
-            if not_found:
-                banner = (
-                    f'<p>Javadoc JARs matching <code>{html.escape(query_desc)}</code> '
-                    f'<strong style="color:#c0392b;">NOT FOUND</strong>. '
-                    f'Showing partial or all available Javadoc JARs ({len(jar_paths)}):</p>'
-                )
-            else:
-                banner = (
-                    f'<p>Found <strong>{len(jar_paths)}</strong> Javadoc JAR(s) matching '
-                    f'<code>{html.escape(query_desc)}</code>:</p>'
-                )
-
-            items = []
-            for idx, jar in enumerate(jar_paths):
-                label = html.escape(shorten_path(jar))
-                items.append(f'<li><a href="/jar/{idx}/index.html" target="_blank">{label}</a></li>')
-
-            page = f"""<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <title>Javadoc Browser - {html.escape(query_desc)}</title>
-  <style>
-    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 2rem; line-height: 1.6; }}
-    code {{ background: #f4f4f4; padding: 2px 6px; border-radius: 4px; }}
-    li {{ margin: 4px 0; }}
-    a {{ text-decoration: none; color: #0366d6; }}
-    a:hover {{ text-decoration: underline; }}
-  </style>
-</head>
-<body>
-  <h2>Local Javadoc JAR Viewer</h2>
-  {banner}
-  <ol>{''.join(items)}</ol>
-</body>
-</html>"""
-            self.wfile.write(page.encode("utf-8"))
+            self.wfile.write(page)
             return
 
-        # Serve files directly from inside the requested JAR: /jar/<id>/<inner_path>
         if path.startswith("/jar/"):
             parts = path.split("/", 3)
             if len(parts) < 3 or parts[2] not in JAR_MAP:
@@ -158,12 +320,11 @@ class JavadocHandler(http.server.BaseHTTPRequestHandler):
 
             jar_file = JAR_MAP[parts[2]]
             inner_path = parts[3] if len(parts) == 4 and parts[3] else "index.html"
+            if inner_path.endswith("/"):
+                inner_path += "index.html"
 
             try:
                 with zipfile.ZipFile(jar_file, "r") as zf:
-                    # Directory listing fallback if trailing slash or folder requested
-                    if inner_path.endswith("/"):
-                        inner_path += "index.html"
                     data = zf.read(inner_path)
             except KeyError:
                 self.send_error(404, f"File not found in JAR: {inner_path}")
@@ -173,11 +334,8 @@ class JavadocHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             ctype, _ = mimetypes.guess_type(inner_path)
-            if not ctype:
-                ctype = "application/octet-stream"
-
             self.send_response(200)
-            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Type", ctype or "application/octet-stream")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -187,29 +345,43 @@ class JavadocHandler(http.server.BaseHTTPRequestHandler):
 
 server = ThreadedHTTPServer(("127.0.0.1", port), JavadocHandler)
 actual_port = server.server_address[1]
-url = f"http://127.0.0.1:{actual_port}/"
-print(f"Serving {len(jar_paths)} Javadoc JAR(s) at {url} (auto-closes after 30m idle)...")
+base_url = f"http://127.0.0.1:{actual_port}"
 
-# Open in preferred browser (Chrome or Firefox)
+# Determine initial URL: jump straight to the matching page if unambiguous!
+terms = raw_query.split()
+target_url = f"{base_url}/?q={urllib.parse.quote(raw_query)}&mode={urllib.parse.quote(mode)}"
+
+if mode in ("auto", "class"):
+    c_hits = search_classes(terms)
+    # If exactly 1 class matches (or 1 exact simple class name match), jump straight to its HTML page
+    exact = [h for h in c_hits if len(terms) == 1 and h[3].lower() == terms[0].lower()]
+    chosen = exact[0] if len(exact) == 1 else (c_hits[0] if len(c_hits) == 1 else None)
+    if chosen:
+        target_url = f"{base_url}/jar/{chosen[0]}/{chosen[4]}"
+elif mode == "method":
+    m_hits = search_methods(terms)
+    if len(m_hits) == 1:
+        target_url = f"{base_url}/jar/{m_hits[0][0]}/{m_hits[0][4]}"
+
+print(f"Indexed {len(CLASS_INDEX)} classes across {len(JAR_MAP)} JARs -> {target_url}")
+
 browser = os.environ.get("JDFF_BROWSER", "").strip()
 if sys.platform == "darwin":
     if browser:
-        subprocess.Popen(["open", "-a", browser, url])
+        subprocess.Popen(["open", "-a", browser, target_url])
     else:
-        # Try Chrome, then Firefox, then default browser
         for app in ("Google Chrome", "Firefox"):
             if os.path.exists(f"/Applications/{app}.app"):
-                subprocess.Popen(["open", "-a", app, url])
+                subprocess.Popen(["open", "-a", app, target_url])
                 break
         else:
-            subprocess.Popen(["open", url])
+            subprocess.Popen(["open", target_url])
 else:
     if browser:
-        subprocess.Popen([browser, url])
+        subprocess.Popen([browser, target_url])
     else:
-        subprocess.Popen(["xdg-open", url])
+        subprocess.Popen(["xdg-open", target_url])
 
-# Auto-shutdown after 30 minutes of inactivity so background processes don't pile up
 def idle_watchdog():
     while True:
         time.sleep(60)
