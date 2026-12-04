@@ -7,6 +7,7 @@ import http.server
 import json
 import mimetypes
 import os
+import posixpath
 import re
 import shutil
 import socketserver
@@ -96,7 +97,7 @@ def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
 
 
 # ---------------------------------------------------------------------------
-# 2. Multi-Module Maven Resolution (`mvn dependency:list` + POM Chain Fallback)
+# 2. Multi-Module Maven Resolution & --fetch Javadoc Downloader
 # ---------------------------------------------------------------------------
 def collect_pom_chain(module_pom: str, root_pom: str) -> list[str]:
     if not module_pom or not os.path.isfile(module_pom):
@@ -133,6 +134,61 @@ def compute_chain_fingerprint(pom_chain: list[str]) -> str:
     return h.hexdigest()
 
 
+def find_mvn_executable(module_pom: str, root_pom: str) -> str | None:
+    """Prefer ./mvnw in root or module directory before falling back to system mvn."""
+    for pom in (root_pom, module_pom):
+        if pom:
+            mvnw = os.path.join(os.path.dirname(os.path.abspath(pom)), "mvnw")
+            if os.path.isfile(mvnw) and os.access(mvnw, os.X_OK):
+                return mvnw
+    return shutil.which("mvn")
+
+
+def fetch_javadocs_via_mvn(module_pom: str, root_pom: str) -> bool:
+    """Run `mvn dependency:resolve -Dclassifier=javadoc` to download missing Javadoc JARs."""
+    if not module_pom or not os.path.isfile(module_pom):
+        print("No pom.xml found in current or parent directories; cannot run --fetch.", file=sys.stderr)
+        return False
+
+    mvn_bin = find_mvn_executable(module_pom, root_pom)
+    if not mvn_bin:
+        print("Error: Neither ./mvnw nor mvn was found on PATH.", file=sys.stderr)
+        return False
+
+    abs_mod = os.path.abspath(module_pom)
+    abs_root = os.path.abspath(root_pom) if root_pom else abs_mod
+    is_multimodule = abs_root != abs_mod and os.path.isfile(abs_root)
+
+    if is_multimodule:
+        work_dir = os.path.dirname(abs_root)
+        rel_mod = os.path.relpath(os.path.dirname(abs_mod), work_dir)
+        cmd = [
+            mvn_bin, "-B",
+            "-f", abs_root,
+            "-pl", rel_mod,
+            "org.apache.maven.plugins:maven-dependency-plugin:resolve",
+            "-Dclassifier=javadoc",
+            "-DincludeScope=test",
+        ]
+    else:
+        work_dir = os.path.dirname(abs_mod)
+        cmd = [
+            mvn_bin, "-B",
+            "-f", abs_mod,
+            "org.apache.maven.plugins:maven-dependency-plugin:resolve",
+            "-Dclassifier=javadoc",
+            "-DincludeScope=test",
+        ]
+
+    print(f"Downloading missing Javadoc JARs via: {' '.join(cmd)}")
+    try:
+        proc = subprocess.run(cmd, cwd=work_dir, text=True, timeout=180)
+        return proc.returncode == 0
+    except Exception as exc:
+        print(f"Maven --fetch failed: {exc}", file=sys.stderr)
+        return False
+
+
 def parse_mvn_output(stdout: str) -> list[tuple[str, str, str]]:
     gav_re = re.compile(
         r"^\s*(?:\[INFO\]\s*)?([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+):[A-Za-z0-9_.-]+:(?:[A-Za-z0-9_.-]+:)?([0-9A-Za-z_.-]+):[a-z]+\b"
@@ -150,7 +206,7 @@ def parse_mvn_output(stdout: str) -> list[tuple[str, str, str]]:
 
 
 def resolve_via_mvn(module_pom: str, root_pom: str) -> tuple[list[tuple[str, str, str]], str]:
-    mvn_bin = shutil.which("mvn")
+    mvn_bin = find_mvn_executable(module_pom, root_pom)
     if not mvn_bin:
         return [], ""
 
@@ -360,7 +416,7 @@ def jar_matches_pom(jar_path: str, pom_deps: list[tuple[str, str, str]]) -> bool
 
 
 # ---------------------------------------------------------------------------
-# 3. Javadoc JAR Discovery & SQLite Indexing
+# 3. Javadoc JAR Discovery & SQLite Indexing (Java 8/11+ & Scaladoc Support)
 # ---------------------------------------------------------------------------
 def discover_jars() -> dict[str, tuple[float, int]]:
     found: dict[str, tuple[float, int]] = {}
@@ -380,7 +436,7 @@ def discover_jars() -> dict[str, tuple[float, int]]:
 
 
 def format_anchor_label(anchor: str) -> str:
-    """Turn Java 8 Javadoc anchors like 'awaitTermination-long-' into 'awaitTermination(long)'."""
+    """Normalize Java 8 ('awaitTermination-long-') and Scaladoc ('awaitTermination():Unit') anchors."""
     if "(" in anchor:
         return anchor
     if "-" in anchor:
@@ -394,8 +450,14 @@ def format_anchor_label(anchor: str) -> str:
 def extract_jar_metadata(jar_path: str):
     classes = []
     members = []
-    # Matches id="..." or name="..." including commas/brackets/spaces in method signatures
-    anchor_re = re.compile(r'(?:id|name)=["\']([A-Za-z0-9_.$(),\[\]<>?-]+)["\']')
+    # Supports Java 8 ('foo-int-'), Java 11+ ('foo(int)'), and Scaladoc ('foo(x:Int):Unit')
+    anchor_re = re.compile(r'(?:id|name)=["\']([A-Za-z0-9_.$(),\[\]<>?: =+-]+)["\']')
+    # Also capture inherited member links inside Java/Scaladoc class pages:
+    # e.g. <a href="StreamingContext.html#awaitTermination():Unit">awaitTermination</a>
+    inherited_link_re = re.compile(
+        r'<a\s+[^>]*href=["\']([^"\'#]+\.html)#([^"\']+)["\'][^>]*>([A-Za-z0-9_$]+)</a>',
+        re.IGNORECASE,
+    )
 
     try:
         with zipfile.ZipFile(jar_path, "r") as zf:
@@ -426,24 +488,43 @@ def extract_jar_metadata(jar_path: str):
                         fqcn = f"{pkg}.{cls}" if pkg else cls
                         inner = f"{pkg.replace('.', '/')}/{cls}.html" if pkg else f"{cls}.html"
                         if inner in name_set:
-                            members.append((fqcn, label, f"{inner}#{urllib.parse.quote(url_anchor)}"))
+                            members.append((fqcn, label, f"{inner}#{urllib.parse.quote(url_anchor, safe='():,')}"))
             else:
-                # Fallback for Java 8 / Scaladoc-style Javadoc HTML files
                 skip_prefixes = (
                     "navbar", "skip", "method.summary", "field.summary",
                     "constructor.summary", "method.detail", "field.detail",
                     "constructor.detail", "nested.class", "enum.constant",
+                    "top", "bottom", "inh.", "search", "reset",
                 )
                 for fqcn, _, inner in classes:
                     content = zf.read(inner).decode("utf-8", errors="ignore")
                     seen = set()
+
+                    # 1. Direct anchors defined on this class/object
                     for m in anchor_re.finditer(content):
-                        anc = m.group(1)
-                        if anc in seen or anc.startswith(skip_prefixes):
+                        anc = html.unescape(m.group(1)).strip()
+                        if not anc or anc in seen or anc.startswith(skip_prefixes):
+                            continue
+                        # Skip Scaladoc structural section IDs
+                        if anc in ("index", "content", "signature", "comment", "constructors", "values", "members"):
                             continue
                         seen.add(anc)
                         display_label = format_anchor_label(anc)
-                        members.append((fqcn, display_label, f"{inner}#{urllib.parse.quote(anc)}"))
+                        members.append((fqcn, display_label, f"{inner}#{urllib.parse.quote(anc, safe='():,')}"))
+
+                    # 2. Inherited method links (e.g. JavaStreamingContext linking to StreamingContext#awaitTermination)
+                    base_dir = posixpath.dirname(inner)
+                    for lm in inherited_link_re.finditer(content):
+                        rel_target, raw_frag, link_text = lm.group(1), html.unescape(lm.group(2)), lm.group(3)
+                        if link_text in seen or link_text.startswith(skip_prefixes):
+                            continue
+                        resolved_target = posixpath.normpath(posixpath.join(base_dir, rel_target))
+                        if resolved_target in name_set:
+                            seen.add(link_text)
+                            display_label = format_anchor_label(raw_frag)
+                            members.append(
+                                (fqcn, display_label, f"{resolved_target}#{urllib.parse.quote(raw_frag, safe='():,')}")
+                            )
     except Exception:
         pass
 
@@ -506,18 +587,13 @@ def sync_cache(conn: sqlite3.Connection) -> dict[int, str]:
 # 4. Order-Independent Query Execution & HTML UI
 # ---------------------------------------------------------------------------
 def expand_query_tokens(q: str) -> list[str]:
-    """Split query on whitespace and dots/hashes (e.g. 'Foo.bar' -> ['Foo', 'bar'])."""
     raw_parts = [t.strip() for t in q.split() if t.strip()]
     tokens: list[str] = []
     for part in raw_parts:
         if "#" in part:
-            sub = [s for s in part.split("#") if s]
-            tokens.extend(sub)
+            tokens.extend([s for s in part.split("#") if s])
         elif "." in part:
-            # Keep dot-separated pieces as individual tokens so both 'org.apache.spark'
-            # and 'JavaStreamingContext.awaitTermination' match cleanly
-            sub = [s for s in part.split(".") if s]
-            tokens.extend(sub)
+            tokens.extend([s for s in part.split(".") if s])
         else:
             tokens.append(part)
     return tokens
@@ -531,7 +607,6 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
     jar_hits, class_hits, method_hits = [], [], []
     tokens_low = [t.lower() for t in tokens]
 
-    # 1. JAR search: every token matches JAR path
     if mode in ("auto", "jar"):
         where = " AND ".join(["path LIKE ?"] * len(tokens))
         params = [f"%{t}%" for t in tokens]
@@ -539,7 +614,6 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
         rows.sort(key=lambda r: (0 if r[0] in pom_jar_ids else 1, r[1]))
         jar_hits = rows
 
-    # 2. Class search: every token matches class FQCN or JAR path
     if mode in ("auto", "class"):
         where = " AND ".join(["(c.fqcn LIKE ? OR j.short_path LIKE ?)"] * len(tokens))
         params = []
@@ -551,7 +625,6 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
             FROM classes c
             JOIN jars j ON c.jar_id = j.id
             WHERE {where}
-            LIMIT 500
             """,
             params,
         ).fetchall()
@@ -564,9 +637,6 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
         )
         class_hits = rows
 
-    # 3. Method / member search (order-independent!):
-    # Every token must match (member_name OR fqcn OR short_path),
-    # AND at least one token must match member_name directly.
     if mode in ("auto", "method"):
         all_clauses = []
         params = []
@@ -583,14 +653,13 @@ def run_queries(conn: sqlite3.Connection, q: str, mode: str, pom_jar_ids: set[in
             FROM members m
             JOIN jars j ON m.jar_id = j.id
             WHERE {' AND '.join(all_clauses)} AND {any_member_clause}
-            LIMIT 500
             """,
             params,
         ).fetchall()
 
         def method_rank(r):
             mname_low = r[3].lower()
-            base_mname = mname_low.split("(", 1)[0]
+            base_mname = mname_low.split("(", 1)[0].split(":", 1)[0]
             exact_member = any(base_mname == tl or mname_low == tl for tl in tokens_low)
             class_simple = r[2].rsplit(".", 1)[-1].lower()
             exact_class = any(class_simple == tl for tl in tokens_low)
@@ -626,7 +695,7 @@ def render_page(
         items = [
             f'<li>{badge(jid)}<a href="/jar/{jid}/{href}" target="_blank"><strong>{html.escape(mname)}</strong></a> '
             f'in <code>{html.escape(fqcn)}</code> <small>({html.escape(short)})</small></li>'
-            for jid, short, fqcn, mname, href in method_hits[:200]
+            for jid, short, fqcn, mname, href in method_hits[:250]
         ]
         sections.append(f"<h3>Method / Member Matches ({len(method_hits)})</h3><ol>{''.join(items)}</ol>")
 
@@ -634,7 +703,7 @@ def render_page(
         items = [
             f'<li>{badge(jid)}<a href="/jar/{jid}/{inner}" target="_blank"><strong>{html.escape(fqcn)}</strong></a> '
             f'<small>({html.escape(short)})</small></li>'
-            for jid, short, fqcn, _, inner in class_hits[:200]
+            for jid, short, fqcn, _, inner in class_hits[:250]
         ]
         sections.append(f"<h3>Class Matches ({len(class_hits)})</h3><ol>{''.join(items)}</ol>")
 
@@ -694,7 +763,7 @@ def render_page(
 <body>
   <h2>Local Javadoc Search</h2>
   <form method="GET" action="/">
-    <input type="text" name="q" value="{html.escape(q)}" placeholder="Class, method (e.g. JavaStreamingContext awaitTermination), or JAR...">
+    <input type="text" name="q" value="{html.escape(q)}" placeholder="Class, method (e.g. awaitTermination or JavaStreamingContext awaitTermination), or JAR...">
     <select name="mode">
       <option value="auto" {"selected" if mode == "auto" else ""}>Auto (Class + Method + JAR)</option>
       <option value="class" {"selected" if mode == "class" else ""}>Class Only</option>
@@ -723,7 +792,6 @@ def pick_direct_url(
     method_hits: list,
     pom_jar_ids: set[int],
 ) -> str | None:
-    """Return a direct class or #member URL when the match is unambiguous."""
     tokens = expand_query_tokens(q)
     if not tokens:
         return None
@@ -752,7 +820,7 @@ def pick_direct_url(
             return None
         exact_m = [
             h for h in method_hits
-            if h[3].lower().split("(", 1)[0] in tokens_low or h[3].lower() in tokens_low
+            if h[3].lower().split("(", 1)[0].split(":", 1)[0] in tokens_low or h[3].lower() in tokens_low
         ]
         pom_exact_m = [h for h in exact_m if h[0] in pom_jar_ids]
         pom_all_m = [h for h in method_hits if h[0] in pom_jar_ids]
@@ -779,11 +847,6 @@ def pick_direct_url(
             return f"{base_url}/jar/{chosen[0]}/index.html" if chosen else None
         return None
 
-    # Auto mode:
-    # If method_hits exist and either:
-    #   - no class matched, OR
-    #   - multiple tokens were given (e.g. "JavaStreamingContext awaitTermination")
-    # prefer jumping directly to the matched method anchor if unambiguous.
     if method_hits and (not class_hits or len(tokens) >= 2):
         direct_m = resolve_method_target()
         if direct_m:
@@ -802,8 +865,12 @@ def main():
     parser.add_argument("--pom", default="")
     parser.add_argument("--root-pom", default="")
     parser.add_argument("--rebuild", type=int, default=0)
+    parser.add_argument("--fetch", type=int, default=0)
     parser.add_argument("terms", nargs="*")
     args = parser.parse_args()
+
+    if args.fetch:
+        fetch_javadocs_via_mvn(args.pom, args.root_pom)
 
     conn = init_db(args.cache, rebuild=bool(args.rebuild))
     jar_map = sync_cache(conn)

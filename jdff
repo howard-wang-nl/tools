@@ -12,6 +12,7 @@ fi
 MODE="auto"
 USE_POM="1"
 REBUILD="0"
+FETCH="0"
 POSITIONAL=()
 
 while [ $# -gt 0 ]; do
@@ -36,8 +37,14 @@ while [ $# -gt 0 ]; do
       REBUILD="1"
       shift
       ;;
+    --fetch)
+      FETCH="1"
+      shift
+      ;;
     -h|--help)
       POSITIONAL=()
+      REBUILD="0"
+      FETCH="0"
       break
       ;;
     *)
@@ -47,18 +54,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ ${#POSITIONAL[@]} -eq 0 ] && [ "$REBUILD" -eq 0 ]; then
+if [ ${#POSITIONAL[@]} -eq 0 ] && [ "$REBUILD" -eq 0 ] && [ "$FETCH" -eq 0 ]; then
   cat <<EOF
 Search cached Javadoc JARs (~/.ivy2/{cache,local}, ~/.m2/repository) using a persistent
 SQLite index, resolving exact dependency versions from Maven (including multi-module POMs).
 
 Usage:
-  $(basename "$0") <term1> [term2 ...]          # Auto: matches classes & JARs; jumps if unambiguous
-  $(basename "$0") -c <ClassName> [filter]      # Search class names across cached Javadoc JARs
-  $(basename "$0") -m <methodName> [classHint]  # Search methods/members & jump to #anchor
+  $(basename "$0") <term1> [term2 ...]          # Auto: matches classes, methods & JARs
+  $(basename "$0") -c <ClassName> [filter]      # Search class names only
+  $(basename "$0") -m <methodName> [classHint]  # Search methods/members only
   $(basename "$0") -j <jarSubstr> ...           # Search JAR filenames only
 
 Options:
+  --fetch       Download missing *-javadoc.jar files via Maven for current pom.xml
   --no-pom      Ignore pom.xml / Maven version prioritization
   --rebuild     Force rebuild of the SQLite index
 
@@ -108,4 +116,5 @@ exec python3 "$PY_SCRIPT" \
   --pom "$MODULE_POM" \
   --root-pom "$ROOT_POM" \
   --rebuild "$REBUILD" \
+  --fetch "$FETCH" \
   -- ${POSITIONAL[@]+"${POSITIONAL[@]}"}
