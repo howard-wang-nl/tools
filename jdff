@@ -50,7 +50,7 @@ done
 if [ ${#POSITIONAL[@]} -eq 0 ] && [ "$REBUILD" -eq 0 ]; then
   cat <<EOF
 Search cached Javadoc JARs (~/.ivy2/{cache,local}, ~/.m2/repository) using a persistent
-SQLite index, prioritizing dependency versions declared in ./pom.xml if present.
+SQLite index, resolving exact dependency versions from Maven (including multi-module POMs).
 
 Usage:
   $(basename "$0") <term1> [term2 ...]          # Auto: matches classes & JARs; jumps if unambiguous
@@ -59,7 +59,7 @@ Usage:
   $(basename "$0") -j <jarSubstr> ...           # Search JAR filenames only
 
 Options:
-  --no-pom      Ignore ./pom.xml version prioritization
+  --no-pom      Ignore pom.xml / Maven version prioritization
   --rebuild     Force rebuild of the SQLite index
 
 Environment variables:
@@ -70,15 +70,44 @@ EOF
   exit 1
 fi
 
-POM_PATH=""
-if [ "$USE_POM" -eq 1 ] && [ -f "$PWD/pom.xml" ]; then
-  POM_PATH="$PWD/pom.xml"
+MODULE_POM=""
+ROOT_POM=""
+
+if [ "$USE_POM" -eq 1 ]; then
+  # 1. Walk up from $PWD to find the nearest pom.xml (current module/submodule)
+  CUR_DIR="$PWD"
+  while true; do
+    if [ -f "$CUR_DIR/pom.xml" ]; then
+      MODULE_POM="$CUR_DIR/pom.xml"
+      break
+    fi
+    PARENT_DIR="$(dirname "$CUR_DIR")"
+    [ "$PARENT_DIR" = "$CUR_DIR" ] && break
+    CUR_DIR="$PARENT_DIR"
+  done
+
+  # 2. From the nearest pom.xml, continue walking up while parent directories have a pom.xml
+  if [ -n "$MODULE_POM" ]; then
+    ROOT_POM="$MODULE_POM"
+    WALK_DIR="$(dirname "$MODULE_POM")"
+    while true; do
+      PARENT_DIR="$(dirname "$WALK_DIR")"
+      [ "$PARENT_DIR" = "$WALK_DIR" ] && break
+      if [ -f "$PARENT_DIR/pom.xml" ]; then
+        ROOT_POM="$PARENT_DIR/pom.xml"
+        WALK_DIR="$PARENT_DIR"
+      else
+        break
+      fi
+    done
+  fi
 fi
 
 exec python3 "$PY_SCRIPT" \
   --mode "$MODE" \
   --port "${JDFF_PORT:-0}" \
   --cache "${JDFF_CACHE:-$HOME/.cache/jdff/index.db}" \
-  --pom "$POM_PATH" \
+  --pom "$MODULE_POM" \
+  --root-pom "$ROOT_POM" \
   --rebuild "$REBUILD" \
   -- "${POSITIONAL[@]}"

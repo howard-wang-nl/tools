@@ -180,7 +180,9 @@ Save as `/usr/local/bin/jdff-server.py` and run `chmod +x /usr/local/bin/jdff-se
 * `jdff --rebuild` — Forces a clean rebuild of `~/.cache/jdff/index.db` without opening a browser.
 * `JDFF_BROWSER=w3m jdff Dataset` — Opens the resolved class page directly inside `w3m` in your terminal.
 
-## Improvement: Use mvn command to find out exact version of the jar file used in current project.
+## Improvement: Use mvn command
+
+to find out exact version of the jar file used in current project.
 
 Using `mvn dependency:list` resolves effective POMs, parent POMs, BOM imports (`<scope>import</scope>`), active profiles, and transitive dependencies—which raw XML parsing of `pom.xml` misses.
 
@@ -200,3 +202,36 @@ Replace `/usr/local/bin/jdff-server.py` with the following (your `/usr/local/bin
 * **Offline-First with Online Retry:** Runs with `-o` first for maximum speed; if Maven returns non-zero because a plugin or parent POM is missing locally, it retries automatically without `-o`.
 * **Per-POM Snapshot Caching:** Stores the resolved `GAV` list in SQLite (`pom_snapshots`) indexed by `pom.xml`'s path, `mtime`, and `size`—so `mvn` runs **once** per `pom.xml` edit, and every subsequent `jdff` lookup in that repository runs in milliseconds.
 
+## Update jdff to walk up parent directories to find the root multi-module pom.xml
+
+and resolve dependencies for the current submodule.
+
+
+To handle multi-module Maven builds accurately, `jdff` needs two pieces of context:
+
+1. **Current Submodule (`--pom`):** The nearest `pom.xml` in the current working directory (or closest ancestor), which defines the exact dependencies of the submodule you are working in.
+2. **Root Reactor POM (`--root-pom`):** Walking up parent directories while a parent `pom.xml` exists (and references the child directory in `<modules>` or sits as the top-level reactor), so Maven resolves reactor-level properties, `<dependencyManagement>`, and sibling inter-module dependencies (`-pl <submodule>`).
+
+Additionally, the SQLite `pom_snapshots` cache key now tracks a hash of **all `pom.xml` mtimes/sizes along the ancestor chain**, ensuring edits to a parent or root BOM POM invalidate the cached dependency snapshot immediately.
+
+---
+
+### 1. Updated Bash Wrapper (`/usr/local/bin/jdff`)
+
+Save as `/usr/local/bin/jdff` and run `chmod +x /usr/local/bin/jdff`:
+
+---
+
+### 2. Updated Python Server (`/usr/local/bin/jdff-server.py`)
+
+Replace `/usr/local/bin/jdff-server.py` with the following:
+
+---
+
+### How Multi-Module Resolution Works
+
+1. **Subdirectory Awareness:** If you run `jdff` from `my-repo/spark-jobs/src/main/scala/...`, the Bash wrapper walks up to find `my-repo/spark-jobs/pom.xml` (`--pom`) and keeps walking up to `my-repo/pom.xml` (`--root-pom`).
+2. **Reactor-Aware Maven Invocation:** Runs `mvn -B -q -o -f /path/to/my-repo/pom.xml -pl spark-jobs org.apache.maven.plugins:maven-dependency-plugin:list` so reactor properties, parent BOM imports, and sibling module dependencies resolve identically to a full reactor build—scoped strictly to `spark-jobs`.
+3. **Ancestor Chain Cache Invalidation:** `compute_chain_fingerprint()` hashes the `(path, mtime, size)` of every `pom.xml` from the submodule up to the root POM; touching either the root POM or the submodule POM automatically refreshes the SQLite snapshot on the next run.
+
+---

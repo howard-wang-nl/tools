@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import concurrent.futures
+import hashlib
 import html
 import http.server
 import json
@@ -43,7 +44,7 @@ def shorten_path(p: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1. SQLite Cache Initialization (Includes pom_snapshots for mvn output)
+# 1. SQLite Cache Initialization
 # ---------------------------------------------------------------------------
 def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
@@ -77,9 +78,8 @@ def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
             FOREIGN KEY(jar_id) REFERENCES jars(id) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS pom_snapshots (
-            pom_path TEXT PRIMARY KEY,
-            mtime REAL NOT NULL,
-            size INTEGER NOT NULL,
+            pom_key TEXT PRIMARY KEY,
+            chain_fingerprint TEXT NOT NULL,
             source TEXT NOT NULL,
             deps_json TEXT NOT NULL
         );
@@ -95,57 +95,51 @@ def init_db(db_path: str, rebuild: bool) -> sqlite3.Connection:
 
 
 # ---------------------------------------------------------------------------
-# 2. Exact Dependency Resolution via `mvn dependency:list` (+ XML Fallback)
+# 2. Multi-Module Maven Resolution (`mvn dependency:list` + POM Chain Fallback)
 # ---------------------------------------------------------------------------
-def resolve_via_mvn(pom_path: str) -> list[tuple[str, str, str]]:
-    """Run `mvn dependency:list` in offline/batch mode to extract exact GAV coordinates."""
-    mvn_bin = shutil.which("mvn")
-    if not mvn_bin:
+def collect_pom_chain(module_pom: str, root_pom: str) -> list[str]:
+    """Return ordered list of pom.xml files from module_pom up to root_pom."""
+    if not module_pom or not os.path.isfile(module_pom):
         return []
+    abs_mod = os.path.abspath(module_pom)
+    abs_root = os.path.abspath(root_pom) if root_pom and os.path.isfile(root_pom) else abs_mod
 
-    pom_dir = os.path.dirname(os.path.abspath(pom_path))
-    cmd = [
-        mvn_bin,
-        "-B",          # Batch mode (non-interactive)
-        "-q",          # Quiet (suppress [INFO] noise except plugin output)
-        "-o",          # Offline mode (fast, uses local ~/.m2 cache)
-        "-f", pom_path,
-        "org.apache.maven.plugins:maven-dependency-plugin:list",
-        "-DoutputAbsoluteArtifactFilename=false",
-        "-DexcludeTransitive=false",
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=pom_dir,
-            capture_output=True,
-            text=True,
-            timeout=25,
-        )
-        # If offline mode failed because a plugin/parent wasn't cached offline, retry online once
-        if proc.returncode != 0:
-            cmd_online = [c for c in cmd if c != "-o"]
-            proc = subprocess.run(
-                cmd_online,
-                cwd=pom_dir,
-                capture_output=True,
-                text=True,
-                timeout=45,
-            )
-        if proc.returncode != 0:
-            return []
-    except Exception:
-        return []
+    chain = [abs_mod]
+    cur_dir = os.path.dirname(abs_mod)
+    root_dir = os.path.dirname(abs_root)
 
-    # Matches lines like:
-    #   org.apache.spark:spark-sql_2.12:jar:3.5.3:compile
-    #   com.fasterxml.jackson.core:jackson-databind:jar:2.17.2:compile -- module ...
+    while cur_dir != root_dir:
+        parent_dir = os.path.dirname(cur_dir)
+        if parent_dir == cur_dir:
+            break
+        candidate = os.path.join(parent_dir, "pom.xml")
+        if os.path.isfile(candidate):
+            chain.append(candidate)
+        cur_dir = parent_dir
+
+    if abs_root not in chain and os.path.isfile(abs_root):
+        chain.append(abs_root)
+    return chain
+
+
+def compute_chain_fingerprint(pom_chain: list[str]) -> str:
+    h = hashlib.sha256()
+    for p in pom_chain:
+        try:
+            st = os.stat(p)
+            h.update(f"{p}:{st.st_mtime}:{st.st_size}\n".encode("utf-8"))
+        except OSError:
+            h.update(f"{p}:missing\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def parse_mvn_output(stdout: str) -> list[tuple[str, str, str]]:
     gav_re = re.compile(
         r"^\s*(?:\[INFO\]\s*)?([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+):[A-Za-z0-9_.-]+:(?:[A-Za-z0-9_.-]+:)?([0-9A-Za-z_.-]+):[a-z]+\b"
     )
     deps: list[tuple[str, str, str]] = []
     seen = set()
-    for line in proc.stdout.splitlines():
+    for line in stdout.splitlines():
         m = gav_re.match(line)
         if m:
             gid, aid, ver = m.group(1), m.group(2), m.group(3)
@@ -155,93 +149,203 @@ def resolve_via_mvn(pom_path: str) -> list[tuple[str, str, str]]:
     return deps
 
 
-def parse_pom_xml_fallback(pom_path: str) -> list[tuple[str, str, str]]:
-    """Fallback static XML parser if mvn is unavailable or fails."""
+def resolve_via_mvn(module_pom: str, root_pom: str) -> tuple[list[tuple[str, str, str]], str]:
+    """
+    Resolve dependencies using `mvn dependency:list`.
+    In a multi-module project (root_pom != module_pom), run from root_pom with
+    `-pl <relative_module_dir>` so reactor properties, BOMs, and sibling modules resolve cleanly.
+    """
+    mvn_bin = shutil.which("mvn")
+    if not mvn_bin:
+        return [], ""
+
+    abs_mod = os.path.abspath(module_pom)
+    abs_root = os.path.abspath(root_pom) if root_pom else abs_mod
+    is_multimodule = abs_root != abs_mod and os.path.isfile(abs_root)
+
+    if is_multimodule:
+        work_dir = os.path.dirname(abs_root)
+        rel_mod = os.path.relpath(os.path.dirname(abs_mod), work_dir)
+        base_cmd = [
+            mvn_bin, "-B", "-q",
+            "-f", abs_root,
+            "-pl", rel_mod,
+            "org.apache.maven.plugins:maven-dependency-plugin:list",
+            "-DoutputAbsoluteArtifactFilename=false",
+            "-DexcludeTransitive=false",
+        ]
+        label = f"mvn -f {os.path.basename(abs_root)} -pl {rel_mod} dependency:list"
+    else:
+        work_dir = os.path.dirname(abs_mod)
+        base_cmd = [
+            mvn_bin, "-B", "-q",
+            "-f", abs_mod,
+            "org.apache.maven.plugins:maven-dependency-plugin:list",
+            "-DoutputAbsoluteArtifactFilename=false",
+            "-DexcludeTransitive=false",
+        ]
+        label = "mvn dependency:list"
+
+    # Attempt 1: Offline mode (-o) for fast resolution
     try:
-        root = ET.parse(pom_path).getroot()
+        proc = subprocess.run(
+            base_cmd[:3] + ["-o"] + base_cmd[3:],
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode == 0:
+            deps = parse_mvn_output(proc.stdout)
+            if deps:
+                return deps, label
     except Exception:
-        return []
+        pass
 
-    for elem in root.iter():
-        if "}" in elem.tag:
-            elem.tag = elem.tag.split("}", 1)[1]
+    # Attempt 2: Online mode (in case parent POM or plugin metadata wasn't cached offline)
+    try:
+        proc = subprocess.run(
+            base_cmd,
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            timeout=50,
+        )
+        if proc.returncode == 0:
+            deps = parse_mvn_output(proc.stdout)
+            if deps:
+                return deps, label
+    except Exception:
+        pass
 
+    # Attempt 3: Direct module POM fallback (if parent wasn't an aggregator listing this module)
+    if is_multimodule:
+        try:
+            direct_cmd = [
+                mvn_bin, "-B", "-q", "-o",
+                "-f", abs_mod,
+                "org.apache.maven.plugins:maven-dependency-plugin:list",
+                "-DoutputAbsoluteArtifactFilename=false",
+                "-DexcludeTransitive=false",
+            ]
+            proc = subprocess.run(
+                direct_cmd,
+                cwd=os.path.dirname(abs_mod),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode == 0:
+                deps = parse_mvn_output(proc.stdout)
+                if deps:
+                    return deps, "mvn dependency:list (module)"
+        except Exception:
+            pass
+
+    return [], ""
+
+
+def parse_pom_chain_fallback(pom_chain: list[str]) -> list[tuple[str, str, str]]:
+    """Static XML fallback merging properties and dependencyManagement from root down to module."""
     props: dict[str, str] = {}
-    proj_ver = root.findtext("version") or root.findtext("parent/version") or ""
-    proj_gid = root.findtext("groupId") or root.findtext("parent/groupId") or ""
-    if proj_ver:
-        props["project.version"] = props["version"] = proj_ver.strip()
-    if proj_gid:
-        props["project.groupId"] = proj_gid.strip()
+    managed_versions: dict[tuple[str, str], str] = {}
+    raw_deps: list[tuple[str, str, str]] = []
 
-    props_el = root.find("properties")
-    if props_el is not None:
-        for child in props_el:
-            if child.text:
-                props[child.tag] = child.text.strip()
+    # Process from root POM down to leaf submodule so child overrides parent
+    for pom_file in reversed(pom_chain):
+        try:
+            root = ET.parse(pom_file).getroot()
+        except Exception:
+            continue
 
-    def resolve_vars(val: str) -> str:
-        for _ in range(5):
-            nv = re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), val)
-            if nv == val:
-                break
-            val = nv
-        return val.strip()
+        for elem in root.iter():
+            if "}" in elem.tag:
+                elem.tag = elem.tag.split("}", 1)[1]
 
-    for k in list(props):
-        props[k] = resolve_vars(props[k])
+        proj_ver = root.findtext("version") or root.findtext("parent/version") or ""
+        proj_gid = root.findtext("groupId") or root.findtext("parent/groupId") or ""
+        if proj_ver:
+            props["project.version"] = props["version"] = proj_ver.strip()
+        if proj_gid:
+            props["project.groupId"] = proj_gid.strip()
 
-    deps: list[tuple[str, str, str]] = []
+        props_el = root.find("properties")
+        if props_el is not None:
+            for child in props_el:
+                if child.text:
+                    props[child.tag] = child.text.strip()
+
+        def resolve_vars(val: str) -> str:
+            for _ in range(6):
+                nv = re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), val)
+                if nv == val:
+                    break
+                val = nv
+            return val.strip()
+
+        for k in list(props):
+            props[k] = resolve_vars(props[k])
+
+        for dep in root.findall("./dependencyManagement/dependencies/dependency"):
+            gid = resolve_vars(dep.findtext("groupId") or "")
+            aid = resolve_vars(dep.findtext("artifactId") or "")
+            ver = resolve_vars(dep.findtext("version") or "")
+            if gid and aid and ver:
+                managed_versions[(gid, aid)] = ver
+
+        if pom_file == pom_chain[0]:
+            for dep in root.findall("./dependencies/dependency"):
+                gid = resolve_vars(dep.findtext("groupId") or "")
+                aid = resolve_vars(dep.findtext("artifactId") or "")
+                ver = resolve_vars(dep.findtext("version") or "")
+                if not ver and (gid, aid) in managed_versions:
+                    ver = managed_versions[(gid, aid)]
+                if aid:
+                    raw_deps.append((gid, aid, ver))
+
     seen = set()
-    for dep in root.findall(".//dependency"):
-        gid = resolve_vars(dep.findtext("groupId") or "")
-        aid = resolve_vars(dep.findtext("artifactId") or "")
-        ver = resolve_vars(dep.findtext("version") or "")
-        if aid and (gid, aid, ver) not in seen:
-            seen.add((gid, aid, ver))
-            deps.append((gid, aid, ver))
-    return deps
+    unique_deps = []
+    for item in raw_deps:
+        if item not in seen:
+            seen.add(item)
+            unique_deps.append(item)
+    return unique_deps
 
 
 def get_project_dependencies(
-    conn: sqlite3.Connection, pom_path: str
+    conn: sqlite3.Connection, module_pom: str, root_pom: str
 ) -> tuple[list[tuple[str, str, str]], str]:
-    """Return ([(groupId, artifactId, version), ...], resolution_source) with SQLite caching."""
-    if not pom_path or not os.path.isfile(pom_path):
+    pom_chain = collect_pom_chain(module_pom, root_pom)
+    if not pom_chain:
         return [], ""
 
-    abs_pom = os.path.abspath(pom_path)
-    try:
-        st = os.stat(abs_pom)
-    except OSError:
-        return [], ""
+    pom_key = f"{pom_chain[0]}|{pom_chain[-1]}"
+    fingerprint = compute_chain_fingerprint(pom_chain)
 
     row = conn.execute(
-        "SELECT mtime, size, source, deps_json FROM pom_snapshots WHERE pom_path = ?",
-        (abs_pom,),
+        "SELECT chain_fingerprint, source, deps_json FROM pom_snapshots WHERE pom_key = ?",
+        (pom_key,),
     ).fetchone()
 
-    if row and row[0] == st.st_mtime and row[1] == st.st_size:
-        return [tuple(x) for x in json.loads(row[3])], f"{row[2]} (cached)"
+    if row and row[0] == fingerprint:
+        return [tuple(x) for x in json.loads(row[2])], f"{row[1]} (cached)"
 
-    print(f"Resolving exact dependency versions via mvn for {abs_pom}...")
-    deps = resolve_via_mvn(abs_pom)
-    source = "mvn dependency:list"
+    print(f"Resolving dependencies via mvn for {pom_chain[0]} (root: {pom_chain[-1]})...")
+    deps, source = resolve_via_mvn(pom_chain[0], pom_chain[-1])
     if not deps:
-        deps = parse_pom_xml_fallback(abs_pom)
+        deps = parse_pom_chain_fallback(pom_chain)
         source = "pom.xml static fallback"
 
     conn.execute(
         """
-        INSERT INTO pom_snapshots (pom_path, mtime, size, source, deps_json)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(pom_path) DO UPDATE SET
-            mtime = excluded.mtime,
-            size = excluded.size,
+        INSERT INTO pom_snapshots (pom_key, chain_fingerprint, source, deps_json)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(pom_key) DO UPDATE SET
+            chain_fingerprint = excluded.chain_fingerprint,
             source = excluded.source,
             deps_json = excluded.deps_json
         """,
-        (abs_pom, st.st_mtime, st.st_size, source, json.dumps(deps)),
+        (pom_key, fingerprint, source, json.dumps(deps)),
     )
     conn.commit()
     return deps, source
@@ -470,7 +574,8 @@ def render_page(
     conn: sqlite3.Connection,
     q: str,
     mode: str,
-    pom_path: str,
+    module_pom: str,
+    root_pom: str,
     pom_source: str,
     pom_jar_ids: set[int],
 ) -> str:
@@ -515,13 +620,19 @@ def render_page(
             f'Showing all {len(all_jars)} cached Javadoc JARs:</p><ol>{"".join(items)}</ol>'
         )
 
-    pom_note = (
-        f'<p class="pom-info">Project POM: <code>{html.escape(pom_path)}</code> '
-        f'via <strong>{html.escape(pom_source)}</strong> '
-        f'({len(pom_jar_ids)} matching Javadoc JAR(s) prioritized)</p>'
-        if pom_path
-        else ""
-    )
+    if module_pom:
+        root_note = (
+            f" (reactor root: <code>{html.escape(root_pom)}</code>)"
+            if root_pom and os.path.abspath(root_pom) != os.path.abspath(module_pom)
+            else ""
+        )
+        pom_note = (
+            f'<p class="pom-info">Module POM: <code>{html.escape(module_pom)}</code>{root_note} '
+            f'via <strong>{html.escape(pom_source)}</strong> '
+            f'({len(pom_jar_ids)} matching Javadoc JAR(s) prioritized)</p>'
+        )
+    else:
+        pom_note = ""
 
     return f"""<!doctype html>
 <html>
@@ -572,6 +683,7 @@ def main():
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--cache", required=True)
     parser.add_argument("--pom", default="")
+    parser.add_argument("--root-pom", default="")
     parser.add_argument("--rebuild", type=int, default=0)
     parser.add_argument("terms", nargs="*")
     args = parser.parse_args()
@@ -587,7 +699,7 @@ def main():
         print(f"SQLite index synced ({len(jar_map)} JARs cached at {args.cache}).")
         return
 
-    pom_deps, pom_source = get_project_dependencies(conn, args.pom)
+    pom_deps, pom_source = get_project_dependencies(conn, args.pom, args.root_pom)
     pom_jar_ids = {jid for jid, path in jar_map.items() if jar_matches_pom(path, pom_deps)}
 
     raw_query = " ".join(args.terms).strip()
@@ -609,7 +721,9 @@ def main():
                 q = params.get("q", [raw_query])[0].strip()
                 m = params.get("mode", [args.mode])[0].strip()
                 with db_lock:
-                    body = render_page(conn, q, m, args.pom, pom_source, pom_jar_ids).encode("utf-8")
+                    body = render_page(
+                        conn, q, m, args.pom, args.root_pom, pom_source, pom_jar_ids
+                    ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
