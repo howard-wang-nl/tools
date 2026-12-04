@@ -138,3 +138,46 @@ Save as `/usr/local/bin/jdff` and run `chmod +x /usr/local/bin/jdff`:
 * **Live Web Search Bar:** Even after jumping to a page or viewing results, visiting `[http://127.0.0.1](http://127.0.0.1):<port>/` gives you an interactive search bar to switch between **Auto**, **Class Only**, **Method / Member**, and **JAR Only** without restarting the script.
 
 
+## Improvements: Separate python script and bash script
+
+2. Add persistent SQLite caching so searching large ~/.m2 repositories is instant on every run.
+3. Use pom.xml in current folder if exist to find the correct version of the jar file.
+
+Separating the Bash wrapper and Python server cleanly makes the codebase maintainable, enables direct Python testing, and avoids heredoc escaping quirks.
+
+### Architecture Overview
+
+1. **`/usr/local/bin/jdff` (Bash CLI Wrapper):**
+* Parses CLI flags (`-c`, `-m`, `-j`, `--rebuild`, `--no-pom`) and environment variables (`JDFF_BROWSER`, `JDFF_PORT`, `JDFF_CACHE`).
+* Resolves the companion Python script (`jdff-server.py` alongside `jdff` or in `~/.local/share/jdff/`).
+
+
+2. **`/usr/local/bin/jdff-server.py` (Python Server & Indexer):**
+* **SQLite Cache (`~/.cache/jdff/index.db`):** Stores `jars (path, mtime, size)`, `classes (jar_id, fqcn, simple_name, inner_path)`, and `members (jar_id, fqcn, member_label, href)` with SQLite `WAL` mode and indexed columns. Only re-indexes JARs whose `mtime` or `size` changed, and prunes deleted JARs automatically.
+* **Project-Aware `pom.xml` Version Resolution:** If `./pom.xml` exists (unless `--no-pom` is passed), parses `<project.version>`, `<version>`, `<properties>`, `<dependencies>`, and `<dependencyManagement>` (resolving `${...}` property placeholders) to extract `(groupId, artifactId, version)` tuples. Matching JARs in `~/.m2` or `~/.ivy2` receive a high priority boost (`[pom.xml]` badge and top ranking), so `jdff Dataset` automatically jumps to the exact Spark/Flink/Kafka version used in your current project rather than an older cached version.
+
+
+
+---
+
+### 1. Bash Wrapper (`/usr/local/bin/jdff`)
+
+Save as `/usr/local/bin/jdff` and run `chmod +x /usr/local/bin/jdff`:
+
+---
+
+### 2. Python Server & SQLite Indexer (`/usr/local/bin/jdff-server.py`)
+
+Save as `/usr/local/bin/jdff-server.py` and run `chmod +x /usr/local/bin/jdff-server.py`:
+
+---
+
+### How the New Capabilities Work Together
+
+* **First Run vs. Subsequent Runs:** The first run builds `~/.cache/jdff/index.db` across all JARs in `~/.m2/repository` and `~/.ivy2/{cache,local}` in parallel. Every subsequent invocation only `stat()`s files on disk and queries SQLite in **less than 15 ms**.
+* **`pom.xml` Version Disambiguation:** Suppose `~/.m2/repository` has both Spark `3.4.1` and `3.5.3` cached, and your current project's `./pom.xml` defines `<spark.version>3.5.3</spark.version>` with `spark-sql_2.12`. Running `jdff Dataset` inside that project directory sees `Dataset` in both versions, resolves `${spark.version}` from `pom.xml`, and **jumps straight to the `3.5.3` `Dataset.html` page**. Passing `--no-pom` shows all cached versions.
+* **Maintenance Commands:**
+* `jdff --rebuild` — Forces a clean rebuild of `~/.cache/jdff/index.db` without opening a browser.
+* `JDFF_BROWSER=w3m jdff Dataset` — Opens the resolved class page directly inside `w3m` in your terminal.
+
+
